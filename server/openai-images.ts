@@ -4,8 +4,6 @@ export type GenerateCandidates = (prompt: string) => Promise<Uint8Array[]>
 export type EditImage = (input: {
   image: Uint8Array
   prompt: string
-  width: number
-  height: number
 }) => Promise<Uint8Array[]>
 
 export class ImageServiceError extends Error {}
@@ -47,9 +45,9 @@ export function createImageGenerator(apiKey: string | undefined, request = fetch
 }
 
 export function createImageEditor(apiKey: string | undefined, request = fetch): EditImage {
-  return async ({ image, prompt, width, height }) => {
+  return async ({ image, prompt }) => {
     const boundary = `picgen-${randomUUID()}`
-    const fields = { model: 'gpt-image-2.6-sunburst', prompt, n: '1', size: editSize(width, height), output_format: 'png' }
+    const fields = { model: 'gpt-image-2.6-sunburst', prompt, n: '1', size: 'auto', output_format: 'png' }
     // FormData converts text line endings when serialized. Preserve the submitted instruction verbatim.
     const body = new Blob([
       ...Object.entries(fields).map(([name, value]) =>
@@ -66,15 +64,6 @@ export function createImageEditor(apiKey: string | undefined, request = fetch): 
     })
     return responseImages(response, '图像服务未返回修改稿。')
   }
-}
-
-function editSize(width: number, height: number) {
-  const longEdge = Math.max(width, height)
-  const shortEdge = Math.min(width, height)
-  const pixels = width * height
-  const supportsExplicitSize = width % 16 === 0 && height % 16 === 0 &&
-    longEdge <= 3840 && longEdge <= shortEdge * 3 && pixels >= 655_360 && pixels <= 8_294_400
-  return supportsExplicitSize ? `${width}x${height}` : 'auto'
 }
 
 function authorization(apiKey: string | undefined) {

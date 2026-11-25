@@ -156,15 +156,14 @@ async function runEdit(store: WorkspaceStore, edit: EditImage, request: EditRequ
     store.failGeneration(request.id, '无法读取本轮底图。')
     return
   }
-  const dimensions = readPngDimensions(image)
-  if (!dimensions) {
+  if (!readPngDimensions(image)) {
     store.failGeneration(request.id, '本轮底图的 PNG 不完整或已损坏。')
     return
   }
 
   let images: Uint8Array[]
   try {
-    images = await edit({ image, prompt: request.prompt, ...dimensions })
+    images = await edit({ image, prompt: request.prompt })
   } catch (error) {
     store.failGeneration(request.id, error instanceof ImageServiceError ? error.message : '无法从图像服务获取修改稿。')
     return
@@ -174,14 +173,8 @@ async function runEdit(store: WorkspaceStore, edit: EditImage, request: EditRequ
     return
   }
   const [result] = images
-  const output = readPngDimensions(result)
-  if (!output) {
+  if (!readPngDimensions(result)) {
     store.failGeneration(request.id, '图像服务返回的修改稿 PNG 不完整或已损坏。')
-    return
-  }
-  if (output.width !== dimensions.width || output.height !== dimensions.height) {
-    store.failGeneration(request.id,
-      `修改稿的尺寸与本轮底图不一致（底图 ${dimensions.width}×${dimensions.height}，修改稿 ${output.width}×${output.height}）。`)
     return
   }
   try {

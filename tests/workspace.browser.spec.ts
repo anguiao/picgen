@@ -3,7 +3,7 @@ import { expect, test } from '@playwright/test'
 import { startDevelopment } from '../server/dev.ts'
 import { startServer } from '../server/http.ts'
 import { createImageGenerator } from '../server/openai-images.ts'
-import { candidatePngs } from './candidate-pngs.ts'
+import { candidatePngs, solidPng } from './candidate-pngs.ts'
 
 test('a new browser page restores the saved description and focuses the input', async ({
   browser,
@@ -185,7 +185,7 @@ test('a failed generation keeps the submitted prompt despite a delayed save, the
   }
 })
 
-test('refinement survives closing, keeps the pending comparison through a failed new creation, and downloads original bytes', async ({
+test('cross-size refinement survives closing, keeps the pending comparison through a failed new creation, and downloads original bytes', async ({
   context, page,
 }, testInfo) => {
   const start = Promise.withResolvers<void>()
@@ -193,15 +193,17 @@ test('refinement survives closing, keeps the pending comparison through a failed
   const saved = Promise.withResolvers<number>()
   const releaseResponse = Promise.withResolvers<void>()
   const instructions: string[] = []
+  const original = solidPng(1448, 1086)
+  const revised = solidPng(1536, 1024, 80)
   let generationCalls = 0
   const server = await startDevelopment({
     dataDirectory: testInfo.outputPath('data'), apiPort: 0, webPort: 0,
     async generateCandidates() {
-      return ++generationCalls === 1 ? candidatePngs : []
+      return ++generationCalls === 1 ? [candidatePngs[0], original] : []
     },
     editImage({ prompt, image }) {
       instructions.push(prompt)
-      expect(image).toEqual(candidatePngs[1])
+      expect(image).toEqual(original)
       start.resolve()
       if (instructions.length === 2) throw new Error('controlled connection failure')
       return finish.promise
@@ -230,13 +232,15 @@ test('refinement survives closing, keeps the pending comparison through a failed
     const reopened = await context.newPage()
     await reopened.goto(server.url)
     await expect(reopened.getByText('正在生成修改稿…')).toBeVisible()
-    finish.resolve([candidatePngs[0]])
+    finish.resolve([revised])
     await expect(reopened.getByRole('heading', { name: '对照修改稿 1' })).toBeVisible()
     await expect(reopened.getByRole('region', { name: '对照修改稿 1' }).getByText(first.trim())).toBeVisible()
     const source = reopened.getByRole('img', { name: '本轮底图 · 候选 B' })
     const result = reopened.getByRole('img', { name: '待采用 · 修改稿 1' })
-    await expect(source).toHaveJSProperty('naturalWidth', 2)
-    await expect(result).toHaveJSProperty('naturalWidth', 2)
+    await expect(source).toHaveJSProperty('naturalWidth', 1448)
+    await expect(source).toHaveJSProperty('naturalHeight', 1086)
+    await expect(result).toHaveJSProperty('naturalWidth', 1536)
+    await expect(result).toHaveJSProperty('naturalHeight', 1024)
     expect((await source.boundingBox())!.x).toBeLessThan((await result.boundingBox())!.x)
     await reopened.reload()
     await expect(reopened.getByRole('heading', { name: '对照修改稿 1' })).toBeVisible()
@@ -287,10 +291,10 @@ test('refinement survives closing, keeps the pending comparison through a failed
     await comparison.getByRole('link', { name: '导出 PNG' }).click()
     const download = await downloading
     expect(download.suggestedFilename()).toBe('PicGen-v2.png')
-    expect(await readFile(await download.path())).toEqual(candidatePngs[0])
+    expect(await readFile(await download.path())).toEqual(revised)
     expect(instructions).toEqual([first, second, second])
   } finally {
-    finish.resolve([candidatePngs[0]])
+    finish.resolve([revised])
     releaseResponse.resolve()
     await server.close()
   }
