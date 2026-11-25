@@ -1,0 +1,52 @@
+import { once } from 'node:events'
+import { existsSync } from 'node:fs'
+import type { AddressInfo } from 'node:net'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { serve } from '@hono/node-server'
+import { serveStatic } from '@hono/node-server/serve-static'
+import { createApp } from './app.ts'
+import { openWorkspaceStore } from './workspace-store.ts'
+
+interface ServerOptions {
+  dataDirectory?: string
+  port?: number
+  serveFrontend: boolean
+}
+
+export async function startServer({
+  dataDirectory = process.env.PICGEN_DATA_DIR ?? fileURLToPath(new URL('../data', import.meta.url)),
+  port = Number(process.env.PICGEN_PORT ?? 3000),
+  serveFrontend,
+}: ServerOptions) {
+  const frontend = fileURLToPath(new URL('../dist', import.meta.url))
+  if (serveFrontend && !existsSync(join(frontend, 'index.html'))) {
+    throw new Error('The frontend build is missing. Run pnpm build first.')
+  }
+
+  const store = openWorkspaceStore(dataDirectory)
+  const app = createApp(store)
+  if (serveFrontend) {
+    app.get('/', serveStatic({ root: frontend, path: 'index.html' }))
+    app.get('/assets/*', serveStatic({ root: frontend }))
+  }
+
+  try {
+    const server = serve({ fetch: app.fetch, hostname: '127.0.0.1', port })
+    await once(server, 'listening')
+    server.once('close', () => store[Symbol.dispose]())
+    const address = server.address() as AddressInfo
+
+    return {
+      url: `http://127.0.0.1:${address.port}`,
+      async close() {
+        const closed = once(server, 'close')
+        server.close()
+        await closed
+      },
+    }
+  } catch (error) {
+    store[Symbol.dispose]()
+    throw error
+  }
+}

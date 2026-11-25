@@ -1,0 +1,32 @@
+{
+  "name": "picgen",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.27.1",
+  "engines": {
+    "node": ">=26 <27"
+  },
+  "scripts": {
+    "dev": "node server/dev.ts",
+    "build": "pnpm typecheck && vite build",
+    "start": "node server/index.ts",
+    "typecheck": "vue-tsc --noEmit",
+    "test": "pnpm test:api && pnpm test:browser",
+    "test:api": "node --test tests/workspace.test.ts",
+    "test:browser": "pnpm build && playwright test"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.11",
+    "hono": "^4.13.21",
+    "vue": "^3.5.46"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.1",
+    "@types/node": "^26.6.6",
+    "@vitejs/plugin-vue": "^6.0.11",
+    "typescript": "~6.0.3",
+    "vite": "^8.3.8",
+    "vue-tsc": "^3.3.14"
+  }
+}
