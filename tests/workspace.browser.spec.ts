@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises'
 import { expect, test } from '@playwright/test'
 import { startDevelopment } from '../server/dev.ts'
 import { startServer } from '../server/http.ts'
@@ -177,6 +178,117 @@ test('a failed generation keeps the submitted prompt despite a delayed save, the
     expect(savedPrompts).toEqual([submitted, retryPrompt])
   } finally {
     releaseSave.resolve()
+    await server.close()
+  }
+})
+
+test('refinement survives closing, keeps the pending comparison through a failed new creation, and downloads original bytes', async ({
+  context, page,
+}, testInfo) => {
+  const start = Promise.withResolvers<void>()
+  const finish = Promise.withResolvers<Uint8Array[]>()
+  const saved = Promise.withResolvers<number>()
+  const releaseResponse = Promise.withResolvers<void>()
+  const instructions: string[] = []
+  let generationCalls = 0
+  const server = await startDevelopment({
+    dataDirectory: testInfo.outputPath('data'), apiPort: 0, webPort: 0,
+    async generateCandidates() {
+      return ++generationCalls === 1 ? candidatePngs : []
+    },
+    editImage({ prompt, image }) {
+      instructions.push(prompt)
+      expect(image).toEqual(candidatePngs[1])
+      start.resolve()
+      if (instructions.length === 2) throw new Error('controlled connection failure')
+      return finish.promise
+    },
+  })
+  const first = '  把背景改成雾蓝。\n保留换行。  '
+  const second = '改换暖灰背景。'
+  const textbox = (target: typeof page) => target.getByRole('textbox', { name: '修改意见' })
+
+  try {
+    await page.goto(server.url)
+    await page.getByRole('textbox', { name: '想生成什么图？' }).fill('创作一张海报。')
+    await page.getByRole('button', { name: '生成 2 张候选' }).click()
+    await page.getByRole('button', { name: '用 B 精修' }).click()
+    await textbox(page).fill(first)
+    await page.close()
+
+    const editing = await context.newPage()
+    await editing.goto(server.url)
+    await expect(textbox(editing)).toHaveValue(first)
+    await editing.getByRole('button', { name: '生成修改稿' }).click({ timeout: 3000 })
+    await start.promise
+    await expect(editing.getByText('正在生成修改稿…')).toBeVisible()
+    await editing.close()
+
+    const reopened = await context.newPage()
+    await reopened.goto(server.url)
+    await expect(reopened.getByText('正在生成修改稿…')).toBeVisible()
+    finish.resolve([candidatePngs[0]])
+    await expect(reopened.getByRole('heading', { name: '对照修改稿 1' })).toBeVisible()
+    await expect(reopened.getByText(first.trim())).toBeVisible()
+    const source = reopened.getByRole('img', { name: '本轮底图 · 候选 B' })
+    const result = reopened.getByRole('img', { name: '待采用 · 修改稿 1' })
+    await expect(source).toHaveJSProperty('naturalWidth', 2)
+    await expect(result).toHaveJSProperty('naturalWidth', 2)
+    expect((await source.boundingBox())!.x).toBeLessThan((await result.boundingBox())!.x)
+    await reopened.reload()
+    await expect(reopened.getByRole('heading', { name: '对照修改稿 1' })).toBeVisible()
+    expect(instructions).toEqual([first])
+
+    await reopened.getByRole('button', { name: '新建创作' }).click()
+    await reopened.getByRole('button', { name: '返回当前创作' }).click()
+    await expect(reopened.getByRole('heading', { name: '对照修改稿 1' })).toBeVisible()
+    await reopened.getByRole('button', { name: '新建创作' }).click()
+    await reopened.getByRole('textbox', { name: '想生成什么图？' }).fill('一次失败的新作。')
+    await reopened.getByRole('button', { name: '生成 2 张候选' }).click()
+    await expect(reopened.getByRole('alert')).toHaveText('图像服务未返回两张候选。')
+    await reopened.getByRole('button', { name: '返回当前创作' }).click()
+    await expect(reopened.getByRole('heading', { name: '对照修改稿 1' })).toBeVisible()
+    await expect(reopened.getByRole('alert')).toHaveCount(0)
+
+    await reopened.getByRole('button', { name: '保留底图，改写要求' }).click()
+    await expect(textbox(reopened)).toHaveValue(first)
+    await textbox(reopened).fill(second)
+    await reopened.getByRole('button', { name: '生成修改稿' }).click()
+    await expect(reopened.getByRole('alert')).toHaveText('无法从图像服务获取修改稿。')
+    await reopened.reload()
+    await expect(textbox(reopened)).toHaveValue(second)
+    await expect(reopened.getByRole('alert')).toHaveText('无法从图像服务获取修改稿。')
+
+    await reopened.route('**/api/creations/*/edits', async (route) => {
+      const response = await route.fetch()
+      saved.resolve(response.status())
+      await releaseResponse.promise
+      if (!reopened.isClosed()) await route.fulfill({ response })
+    })
+    await reopened.getByRole('button', { name: '重试生成修改稿' }).click()
+    expect(await saved.promise).toBe(201)
+    await reopened.close()
+    releaseResponse.resolve()
+
+    const comparison = await context.newPage()
+    await comparison.goto(server.url)
+    await expect(comparison.getByRole('heading', { name: '对照修改稿 2' })).toBeVisible()
+    const adoptedUrl = await comparison.getByRole('img', { name: '待采用 · 修改稿 2' }).getAttribute('src')
+    await comparison.getByRole('button', { name: '采用这张' }).click()
+    await expect(textbox(comparison)).toHaveValue('')
+    const base = comparison.getByRole('img', { name: '当前底图 · 修改稿 2' })
+    await expect(base).toHaveAttribute('src', adoptedUrl!)
+    await comparison.reload()
+    await expect(base).toBeVisible()
+    const downloading = comparison.waitForEvent('download')
+    await comparison.getByRole('link', { name: '导出 PNG' }).click()
+    const download = await downloading
+    expect(download.suggestedFilename()).toBe('PicGen-v2.png')
+    expect(await readFile(await download.path())).toEqual(candidatePngs[0])
+    expect(instructions).toEqual([first, second, second])
+  } finally {
+    finish.resolve([candidatePngs[0]])
+    releaseResponse.resolve()
     await server.close()
   }
 })

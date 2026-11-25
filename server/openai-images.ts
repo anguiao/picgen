@@ -1,4 +1,12 @@
+import { randomUUID } from 'node:crypto'
+
 export type GenerateCandidates = (prompt: string) => Promise<Uint8Array[]>
+export type EditImage = (input: {
+  image: Uint8Array
+  prompt: string
+  width: number
+  height: number
+}) => Promise<Uint8Array[]>
 
 export class ImageServiceError extends Error {}
 
@@ -20,12 +28,10 @@ const errorReasons = new Map([
 
 export function createImageGenerator(apiKey: string | undefined, request = fetch): GenerateCandidates {
   return async (prompt) => {
-    if (!apiKey) throw new ImageServiceError('本机服务尚未设置 OPENAI_API_KEY。')
-
     const response = await request('https://api.openai.com/v1/images/generations', {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${apiKey}`,
+        ...authorization(apiKey),
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
@@ -36,19 +42,50 @@ export function createImageGenerator(apiKey: string | undefined, request = fetch
         output_format: 'png',
       }),
     })
-    if (!response.ok) throw new ImageServiceError(await responseError(response))
-
-    const result: unknown = await response.json()
-    if (typeof result !== 'object' || result === null || !('data' in result) || !Array.isArray(result.data)) {
-      throw new ImageServiceError('图像服务未返回候选图片。')
-    }
-    return result.data.map((item: unknown) => {
-      if (typeof item !== 'object' || item === null || !('b64_json' in item) || typeof item.b64_json !== 'string') {
-        throw new ImageServiceError('图像服务返回的图片数据不完整。')
-      }
-      return Buffer.from(item.b64_json, 'base64')
-    })
+    return responseImages(response, '图像服务未返回候选图片。')
   }
+}
+
+export function createImageEditor(apiKey: string | undefined, request = fetch): EditImage {
+  return async ({ image, prompt, width, height }) => {
+    const boundary = `picgen-${randomUUID()}`
+    const fields = { model: 'gpt-image-2.6-sunburst', prompt, n: '1', size: `${width}x${height}`, output_format: 'png' }
+    // FormData converts text line endings when serialized. Preserve the submitted instruction verbatim.
+    const body = new Blob([
+      ...Object.entries(fields).map(([name, value]) =>
+        `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`),
+      `--${boundary}\r\nContent-Disposition: form-data; name="image[]"; filename="source.png"\r\nContent-Type: image/png\r\n\r\n`,
+      Uint8Array.from(image),
+      `\r\n--${boundary}--\r\n`,
+    ], { type: `multipart/form-data; boundary=${boundary}` })
+
+    const response = await request('https://api.openai.com/v1/images/edits', {
+      method: 'POST',
+      headers: authorization(apiKey),
+      body,
+    })
+    return responseImages(response, '图像服务未返回修改稿。')
+  }
+}
+
+function authorization(apiKey: string | undefined) {
+  if (!apiKey) throw new ImageServiceError('本机服务尚未设置 OPENAI_API_KEY。')
+  return { Authorization: `Bearer ${apiKey}` }
+}
+
+async function responseImages(response: Response, missingMessage: string) {
+  if (!response.ok) throw new ImageServiceError(await responseError(response))
+
+  const result: unknown = await response.json()
+  if (typeof result !== 'object' || result === null || !('data' in result) || !Array.isArray(result.data)) {
+    throw new ImageServiceError(missingMessage)
+  }
+  return result.data.map((item: unknown) => {
+    if (typeof item !== 'object' || item === null || !('b64_json' in item) || typeof item.b64_json !== 'string') {
+      throw new ImageServiceError('图像服务返回的图片数据不完整。')
+    }
+    return Buffer.from(item.b64_json, 'base64')
+  })
 }
 
 async function responseError(response: Response) {

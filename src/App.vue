@@ -1,49 +1,53 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import { promptLimit, type DraftEdit, type DraftVersion, type Workspace } from '../shared/workspace.ts'
+import { promptLimit, type EditDecision, type Workspace } from '../shared/workspace.ts'
 import { api } from './api.ts'
 import CandidateSelection from './CandidateSelection.vue'
-import { clearPendingDraft, readPendingDraft, writePendingDraft } from './pending-draft.ts'
+import EditComparison from './EditComparison.vue'
+import ImageRefinement from './ImageRefinement.vue'
+import { useDraft } from './use-draft.ts'
 
 const loadState = ref<'loading' | 'ready' | 'error'>('loading')
-const saveState = ref<'idle' | 'saving' | 'saved' | 'error'>('idle')
 const workspace = ref<Workspace>()
-const action = ref<'generate' | 'navigate' | 'select'>()
+const action = ref<'creation' | 'edit' | 'navigate' | 'select' | 'decide'>()
 const actionError = ref('')
-const prompt = ref('')
 const editor = ref<HTMLTextAreaElement>()
-let draftVersion: DraftVersion
-let queuedDraft: DraftEdit | undefined
-let savingDraft = false
 let pollTimer: number | undefined
 let mounted = true
 
 const creation = computed(() => workspace.value?.creation)
+const activeRequest = computed(() => workspace.value?.request)
 const isDraftOpen = computed(() => !!workspace.value?.newDraft || !creation.value)
-const isServerGenerating = computed(() => workspace.value?.request?.status === 'running')
-const isWaiting = computed(() => action.value === 'generate' || isServerGenerating.value)
-const draftError = computed(() => workspace.value?.request?.error)
-const isRetry = computed(() => !!draftError.value)
+const isServerGenerating = computed(() => activeRequest.value?.status === 'running')
+const isWaiting = computed(() => action.value === 'creation' || action.value === 'edit' || isServerGenerating.value)
+const draftError = computed(() => activeRequest.value?.kind === 'creation' ? activeRequest.value.error : null)
+const editError = computed(() => activeRequest.value?.kind === 'edit' ? activeRequest.value.error : null)
+const currentBase = computed(() => creation.value?.versions.find(({ id }) => id === creation.value?.currentBaseVersionId))
+const pendingVersion = computed(() => {
+  const version = creation.value?.versions.find(({ id }) => id === creation.value?.pendingVersionId)
+  return version?.status === 'pending' ? version : undefined
+})
+const comparisonSource = computed(() => creation.value?.versions.find(({ id }) => id === pendingVersion.value?.parentVersionId))
 const title = computed(() => {
   if (isDraftOpen.value) return '新建创作'
   return creation.value?.selectedCandidateId ? '精修图片' : '选一张开始精修'
 })
 
-const editorValue = computed({
-  get: () => prompt.value,
-  set(value: string) {
-    prompt.value = value
-    const bufferedVersion = readPendingDraft()?.draftVersion
-    const bufferedRevision = bufferedVersion?.id === draftVersion.id ? bufferedVersion.revision : 0
-    draftVersion = {
-      id: draftVersion.id,
-      revision: Math.max(draftVersion.revision, bufferedRevision) + 1,
-    }
-    queuedDraft = { prompt: value, draftVersion }
-    writePendingDraft(queuedDraft)
-    void saveDraft()
-  },
-})
+const newDraft = useDraft('picgen.pendingDraft', () => !!action.value || isWaiting.value, async (draft) => {
+  const response = await api.workspace.$patch({ json: draft }, { init: { keepalive: true } })
+  if (response.status === 409) return (await response.json()).workspace
+  if (!response.ok) throw new Error('Could not save the draft')
+}, applyWorkspace)
+const editDraft = useDraft('picgen.pendingEdit', () => !!action.value || isWaiting.value || !!pendingVersion.value, async (draft) => {
+  const response = await api.creations[':id'].view.$patch({
+    param: { id: creation.value!.id },
+    json: { instruction: draft.prompt, draftVersion: draft.draftVersion },
+  }, { init: { keepalive: true } })
+  if (response.status === 409) return (await response.json()).workspace
+  if (!response.ok) throw new Error('Could not save the instruction')
+}, applyWorkspace)
+const { value: prompt, saveState, save: saveDraft } = newDraft
+const { value: instruction, saveState: editSaveState, save: saveEditDraft } = editDraft
 
 const status = computed(() => isWaiting.value ? '正在生成两张候选…' : ({
   idle: '草稿会自动保存到本机',
@@ -73,27 +77,18 @@ async function loadWorkspace() {
     return
   }
   loadState.value = 'ready'
-  void saveDraft()
+  saveDrafts()
   await focusDraft()
 }
 
 function applyWorkspace(state: Workspace) {
   workspace.value = state
-  const buffered = readPendingDraft()
-  if (!isServerGenerating.value && buffered?.draftVersion.id === state.draftVersion.id &&
-      buffered.draftVersion.revision > state.draftVersion.revision) {
-    queuedDraft = buffered
-    draftVersion = buffered.draftVersion
-    prompt.value = buffered.prompt
-    saveState.value = 'idle'
-    return
-  }
-
-  if (buffered) clearPendingDraft(buffered)
-  queuedDraft = undefined
-  draftVersion = state.draftVersion
-  prompt.value = state.newDraft?.prompt ?? ''
-  saveState.value = state.newDraft ? 'saved' : 'idle'
+  newDraft.restore(state.draftVersion, state.newDraft?.prompt, isServerGenerating.value)
+  const savedEdit = state.creation
+  const savedInstruction = savedEdit && (savedEdit.instruction || savedEdit.editDraftVersion.revision)
+    ? savedEdit.instruction : undefined
+  const editLocked = !!savedEdit?.pendingVersionId || (isServerGenerating.value && state.request?.kind === 'edit')
+  editDraft.restore(savedEdit?.editDraftVersion, savedInstruction, editLocked)
   if (isServerGenerating.value) pollWorkspace()
 }
 
@@ -108,7 +103,10 @@ function pollWorkspace() {
       pollWorkspace()
       return
     }
-    if (!isServerGenerating.value) await focusDraft()
+    if (!isServerGenerating.value) {
+      saveDrafts()
+      await focusDraft()
+    }
   }, 600)
 }
 
@@ -119,43 +117,26 @@ async function focusDraft() {
   }
 }
 
-async function saveDraft() {
-  if (!queuedDraft || savingDraft || action.value || isWaiting.value) return
-  savingDraft = true
-  saveState.value = 'saving'
-  try {
-    while (queuedDraft && !action.value && !isWaiting.value) {
-      const current: DraftEdit = queuedDraft
-      const response = await api.workspace.$patch({ json: current }, { init: { keepalive: true } })
-      if (response.status === 409) {
-        const { workspace: next } = await response.json()
-        if (current.draftVersion.id !== draftVersion.id || action.value) break
-        applyWorkspace(next)
-        if (queuedDraft) saveState.value = 'saving'
-        continue
-      }
-      if (!response.ok) throw new Error('Could not save the draft')
-      clearPendingDraft(current)
-      if (queuedDraft === current) {
-        queuedDraft = undefined
-        saveState.value = 'saved'
-      }
-    }
-  } catch {
-    if (queuedDraft) saveState.value = 'error'
-  } finally {
-    savingDraft = false
-  }
+function saveDrafts() {
+  void saveDraft()
+  void saveEditDraft()
 }
 
-async function generateCandidates() {
-  if (action.value || isWaiting.value || !prompt.value.trim()) return
-  const submission = { requestId: crypto.randomUUID(), prompt: prompt.value, draftVersion }
-  action.value = 'generate'
+async function generate(input: { kind: 'creation' } | { kind: 'edit'; sourceVersionId: string }) {
+  const { kind } = input
+  const draft = kind === 'creation' ? newDraft : editDraft
+  if (action.value || isWaiting.value || !draft.value.value.trim()) return
+  const submission = { requestId: crypto.randomUUID(), ...draft.submission() }
+  action.value = kind
   actionError.value = ''
   try {
-    const response = await api.creations.$post({ json: submission })
-    if (response.status === 409) {
+    const response = kind === 'creation'
+      ? await api.creations.$post({ json: submission })
+      : await api.creations[':id'].edits.$post({
+        param: { id: creation.value!.id },
+        json: { ...submission, sourceVersionId: input.sourceVersionId },
+      })
+    if (response.status === 409 || response.status === 404) {
       const { error, workspace: next } = await response.json()
       applyWorkspace(next)
       if (!isServerGenerating.value) actionError.value = error
@@ -173,7 +154,7 @@ async function generateCandidates() {
     }
   } finally {
     action.value = undefined
-    void saveDraft()
+    saveDrafts()
     await focusDraft()
   }
 }
@@ -193,7 +174,7 @@ async function changeDraftView(open: boolean) {
     actionError.value = '无法切换工作区，请重试。'
   } finally {
     action.value = undefined
-    void saveDraft()
+    saveDrafts()
     await focusDraft()
   }
 }
@@ -212,12 +193,42 @@ async function selectCandidate(versionId: string) {
       applyWorkspace(await readWorkspace())
     } else {
       if (!response.ok) throw new Error('Could not select the candidate')
-      workspace.value = { ...current, creation: await response.json() }
+      applyWorkspace({ ...current, creation: await response.json() })
     }
   } catch {
     actionError.value = '无法选定这张候选，请重试。'
   } finally {
     action.value = undefined
+  }
+}
+
+async function decideEdit(decision: EditDecision) {
+  if (action.value || isWaiting.value || !creation.value || !pendingVersion.value) return
+  action.value = 'decide'
+  actionError.value = ''
+  try {
+    const response = await api.creations[':id'].decisions.$post({
+      param: { id: creation.value.id },
+      json: decision,
+    })
+    if (response.status === 409 || response.status === 404) {
+      const { error, workspace: next } = await response.json()
+      applyWorkspace(next)
+      actionError.value = error
+    } else {
+      if (!response.ok) throw new Error('Could not decide on the revision')
+      applyWorkspace(await response.json())
+    }
+  } catch {
+    actionError.value = '无法确认本次决定，请检查本机服务。'
+    try {
+      applyWorkspace(await readWorkspace())
+    } catch {
+      // Keep the current comparison until the workspace can be read again.
+    }
+  } finally {
+    action.value = undefined
+    saveDrafts()
   }
 }
 </script>
@@ -231,14 +242,14 @@ async function selectCandidate(versionId: string) {
         v-if="loadState === 'ready' && !isDraftOpen"
         type="button"
         class="header-action"
-        :disabled="!!action"
+        :disabled="!!action || isWaiting"
         @click="changeDraftView(true)"
       >新建创作</button>
     </div>
   </header>
 
   <main class="workspace" aria-labelledby="workspace-title">
-    <h1 id="workspace-title">{{ title }}</h1>
+    <h1 v-if="loadState !== 'ready' || isDraftOpen || !pendingVersion" id="workspace-title">{{ title }}</h1>
 
     <template v-if="loadState === 'ready'">
       <p v-if="actionError" role="alert" class="workspace-error">{{ actionError }}</p>
@@ -247,7 +258,7 @@ async function selectCandidate(versionId: string) {
         <textarea
           id="prompt"
           ref="editor"
-          v-model="editorValue"
+          v-model="prompt"
           :maxlength="promptLimit"
           :disabled="!!action || isWaiting"
           rows="6"
@@ -263,8 +274,8 @@ async function selectCandidate(versionId: string) {
             type="button"
             class="primary"
             :disabled="!!action || isWaiting || !prompt.trim()"
-            @click="generateCandidates"
-          >{{ isRetry ? '重试生成候选' : '生成 2 张候选' }}</button>
+            @click="generate({ kind: 'creation' })"
+          >{{ draftError ? '重试生成候选' : '生成 2 张候选' }}</button>
           <button
             v-if="creation"
             type="button"
@@ -274,11 +285,31 @@ async function selectCandidate(versionId: string) {
         </div>
       </div>
       <template v-else-if="creation">
-        <CandidateSelection :key="creation.id" :creation="creation" :disabled="!!action" @select="selectCandidate" />
-        <div v-if="creation.selectedCandidateId" class="draft edit-input">
-          <label for="instruction">修改意见</label>
-          <textarea id="instruction" rows="3" :maxlength="promptLimit"></textarea>
-        </div>
+        <EditComparison
+          v-if="pendingVersion && comparisonSource"
+          :base="comparisonSource"
+          :pending="pendingVersion"
+          :disabled="!!action || isWaiting"
+          @decide="decideEdit"
+        />
+        <ImageRefinement
+          v-else-if="currentBase"
+          v-model="instruction"
+          :base="currentBase"
+          :disabled="!!action || isWaiting"
+          :waiting="isWaiting"
+          :error="editError"
+          :save-state="editSaveState"
+          @generate="(sourceVersionId) => generate({ kind: 'edit', sourceVersionId })"
+          @save="saveEditDraft"
+        />
+        <CandidateSelection
+          :key="creation.id"
+          :creation="creation"
+          :disabled="!!action"
+          :compact="!!currentBase"
+          @select="selectCandidate"
+        />
       </template>
     </template>
 
@@ -362,14 +393,6 @@ h1 {
   background: #fff;
   border: 1px solid #dce2d9;
   border-radius: 14px;
-}
-
-.edit-input {
-  margin-top: 20px;
-}
-
-.edit-input textarea {
-  min-height: 90px;
 }
 
 label {

@@ -10,10 +10,10 @@ import { test } from 'node:test'
 import { crc32 } from 'node:zlib'
 import { createApp } from '../server/app.ts'
 import { startServer } from '../server/http.ts'
-import { createImageGenerator } from '../server/openai-images.ts'
+import { createImageGenerator, ImageServiceError } from '../server/openai-images.ts'
 import { readPngDimensions } from '../server/png.ts'
 import { openWorkspaceStore } from '../server/workspace-store.ts'
-import { candidatePngs } from './candidate-pngs.ts'
+import { candidatePngs, portraitPng } from './candidate-pngs.ts'
 
 test('the workspace saves an exact draft before a creation exists and restores it after reopening SQLite', async (t) => {
   const dataDirectory = mkdtempSync(join(tmpdir(), 'picgen-test-'))
@@ -483,6 +483,251 @@ test('reopening after a process crash interrupts the uncommitted batch and remov
   assert.equal(store.read().request?.status, 'completed')
   assert.equal(store.read().creation?.candidates.length, 2)
   assert.deepEqual(readdirSync(join(dataDirectory, 'images')).length, 2)
+})
+
+test('the OpenAI editor uploads the exact source PNG and complete instruction as multipart', async () => {
+  const { createImageEditor } = await import('../server/openai-images.ts')
+  const prompt = '  将背景改为雾蓝。\n保留原文。  '
+  const edit = createImageEditor('test-key', async (url, options) => {
+    assert.equal(url, 'https://api.openai.com/v1/images/edits')
+    const request = new Request(url, options)
+    assert.equal(request.method, 'POST')
+    assert.match(request.headers.get('content-type')!, /^multipart\/form-data; boundary=/)
+    assert.equal(request.headers.get('authorization'), 'Bearer test-key')
+    const form = await request.formData()
+    const image = form.get('image[]')
+    assert.ok(image instanceof File)
+    assert.equal(image.type, 'image/png')
+    assert.deepEqual(Buffer.from(await image.arrayBuffer()), portraitPng)
+    form.delete('image[]')
+    assert.deepEqual(Object.fromEntries(form), {
+      model: 'gpt-image-2.6-sunburst', prompt, n: '1', size: '2x3', output_format: 'png',
+    })
+    return Response.json({ data: [{ b64_json: portraitPng.toString('base64') }] })
+  })
+  assert.deepEqual(await edit({ image: portraitPng, prompt, width: 2, height: 3 }), [portraitPng])
+})
+
+test('edits are bound to the current base, deduplicated, and branch when a result is rejected', async (t) => {
+  const dataDirectory = mkdtempSync(join(tmpdir(), 'picgen-test-'))
+  t.after(() => rmSync(dataDirectory, { recursive: true, force: true }))
+  using store = openWorkspaceStore(dataDirectory)
+  const started = Promise.withResolvers<void>()
+  const finish = Promise.withResolvers<Uint8Array[]>()
+  const calls: Array<{ image: Uint8Array; prompt: string; width: number; height: number }> = []
+  const app = createApp(store, async () => candidatePngs, (input) => {
+    calls.push(input)
+    assert.equal(store.read().request?.status, 'running')
+    started.resolve()
+    return calls.length === 1 ? finish.promise : Promise.resolve([candidatePngs[0]])
+  })
+  const { creation } = await (await app.request('/api/creations', json('POST', {
+    requestId: randomUUID(), prompt: '最初的描述',
+  }))).json()
+  const [a, b] = creation.candidates
+  const path = `/api/creations/${creation.id}`
+  const edit = (submission: Record<string, unknown>) => app.request(`${path}/edits`, json('POST', submission))
+  const decide = (versionId: string, decision: string) => app.request(`${path}/decisions`, json('POST', { versionId, decision }))
+  const prompt = '  换成雾蓝背景。\n保留前景。  '
+  const submission = { requestId: randomUUID(), sourceVersionId: b.id, prompt }
+  assert.equal((await app.request(`${path}/selection`, json('PUT', { versionId: b.id }))).status, 200)
+  assert.equal((await edit({ ...submission, sourceVersionId: a.id })).status, 409)
+
+  const draft = await app.request(`${path}/view`, request({ instruction: prompt }))
+  assert.equal(draft.status, 200)
+  const view = await app.request(`${path}/view`, request({ viewedVersionId: a.id }))
+  assert.equal(view.status, 200)
+  assert.equal((await view.json()).creation.instruction, prompt)
+  assert.equal((await app.request(`${path}/view`, request({ viewedVersionId: randomUUID() }))).status, 404)
+  const draftUpdate = await app.request(`${path}/view`, request({ instruction: '更新草稿' }))
+  const drafted = (await draftUpdate.json()).creation
+  assert.equal(drafted.viewedVersionId, a.id)
+  const clearedView = await app.request(`${path}/view`, request({ viewedVersionId: null }))
+  assert.equal((await clearedView.json()).creation.instruction, '更新草稿')
+
+  const draftVersion = { ...drafted.editDraftVersion, revision: drafted.editDraftVersion.revision + 1 }
+  const pending = app.request(`${path}/edits`, json('POST', { ...submission, draftVersion }))
+  try {
+    assert.equal(await Promise.race([started.promise, Promise.resolve(pending).then((response) => response.status)]), undefined)
+    const during = store.read()
+    assert.equal(during.request?.kind, 'edit')
+    assert.equal(during.creation?.instruction, prompt)
+    assert.equal(during.creation?.currentBaseVersionId, b.id)
+    assert.equal((await edit(submission)).status, 202)
+    assert.equal((await edit({ ...submission, prompt: '伪造的重复请求' })).status, 409)
+    assert.equal((await edit({ ...submission, requestId: randomUUID() })).status, 409)
+    assert.equal((await app.request('/api/creations', json('POST', { requestId: randomUUID(), prompt }))).status, 409)
+    assert.deepEqual(calls, [{ image: candidatePngs[1], prompt, width: 2, height: 2 }])
+  } finally {
+    finish.resolve([candidatePngs[0]])
+  }
+
+  const completed = await pending
+  assert.equal(completed.status, 201)
+  const first = await completed.json()
+  const firstId = first.creation.pendingVersionId
+  assert.equal(first.request.resultVersionId, firstId)
+  assert.deepEqual(first.creation.versions.at(-1), {
+    id: firstId, parentVersionId: b.id, choice: null, number: 1, status: 'pending', prompt,
+  })
+  assert.equal((await edit({ ...submission, requestId: randomUUID() })).status, 409)
+  assert.equal((await decide(a.id, 'adopt')).status, 409)
+  assert.equal((await decide(firstId, 'revise')).status, 200)
+  assert.equal(store.read().creation?.instruction, prompt)
+  assert.equal(store.read().creation?.currentBaseVersionId, b.id)
+  assert.equal((await app.request(`${path}/view`, request({
+    instruction: '迟到的草稿', draftVersion: drafted.editDraftVersion,
+  }))).status, 409)
+  assert.equal((await edit(submission)).status, 200)
+
+  const second = await edit({ ...submission, requestId: randomUUID(), prompt: '改为暖灰' })
+  assert.equal(second.status, 201)
+  const secondId = (await second.json()).creation.pendingVersionId
+  assert.equal((await decide(firstId, 'adopt')).status, 409)
+  const adopted = await decide(secondId, 'adopt')
+  assert.equal(adopted.status, 200)
+  const final = (await adopted.json()).creation
+  assert.equal(final.pendingVersionId, null)
+  assert.equal(final.currentBaseVersionId, secondId)
+  assert.equal(final.instruction, '')
+  assert.deepEqual(final.versions.slice(2).map(({ parentVersionId, number, status }: typeof final.versions[number]) =>
+    [parentVersionId, number, status]), [[b.id, 1, 'rejected'], [b.id, 2, 'adopted']])
+  const download = await app.request(`/api/versions/${secondId}/image`)
+  assert.deepEqual(Buffer.from(await download.arrayBuffer()), candidatePngs[0])
+  assert.equal((await edit({ ...submission, requestId: randomUUID() })).status, 409)
+  assert.equal((await edit({ ...submission, requestId: randomUUID(), sourceVersionId: secondId })).status, 201)
+  assert.deepEqual(calls.map(({ image }) => image), [candidatePngs[1], candidatePngs[1], candidatePngs[0]])
+})
+
+test('failed edits preserve the current base and exact submitted instruction for manual retry', async (t) => {
+  const dataDirectory = mkdtempSync(join(tmpdir(), 'picgen-test-'))
+  t.after(() => rmSync(dataDirectory, { recursive: true, force: true }))
+  using store = openWorkspaceStore(dataDirectory)
+  const outcomes = [new ImageServiceError('图像服务拒绝本轮。'), [], [Buffer.from('broken')], [candidatePngs[0]], [portraitPng], [portraitPng]]
+  let calls = 0
+  const app = createApp(store, async () => [candidatePngs[0], portraitPng], async (input) => {
+    calls++
+    assert.deepEqual(input.image, portraitPng)
+    assert.deepEqual([input.width, input.height], [2, 3])
+    const result = outcomes.shift()!
+    if (result instanceof Error) throw result
+    return result
+  })
+  const { creation } = await (await app.request('/api/creations', json('POST', {
+    requestId: randomUUID(), prompt: '最初的描述',
+  }))).json()
+  const sourceVersionId = creation.candidates[1].id
+  const path = `/api/creations/${creation.id}`
+  await app.request(`${path}/selection`, json('PUT', { versionId: sourceVersionId }))
+  const prompt = '  本轮精修原文。\n保留空白。  '
+  const files = readdirSync(join(dataDirectory, 'images'))
+  using db = new DatabaseSync(join(dataDirectory, 'workspace.sqlite'))
+  db.exec(`CREATE TRIGGER reject_edit BEFORE INSERT ON versions WHEN NEW.parent_version_id IS NOT NULL
+    BEGIN SELECT RAISE(ABORT, 'no edit inserts'); END;`)
+
+  for (const reason of [/拒绝本轮/, /一张修改稿/, /PNG/, /尺寸/, /保存/]) {
+    const submission = { requestId: randomUUID(), sourceVersionId, prompt }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await app.request(`${path}/edits`, json('POST', submission))
+      assert.equal(response.status, 200)
+      const state = (await response.json()).workspace
+      assert.equal(state.request.status, 'failed')
+      assert.match(state.request.error, reason)
+      assert.equal(state.creation.currentBaseVersionId, sourceVersionId)
+      assert.equal(state.creation.pendingVersionId, null)
+      assert.equal(state.creation.instruction, prompt)
+      assert.equal(state.creation.versions.length, 2)
+      assert.deepEqual(readdirSync(join(dataDirectory, 'images')), files)
+    }
+  }
+  assert.equal(calls, 5)
+  db.exec('DROP TRIGGER reject_edit')
+  assert.equal((await app.request(`${path}/edits`, json('POST', { requestId: randomUUID(), sourceVersionId, prompt }))).status, 201)
+  assert.equal(calls, 6)
+})
+
+test('an interrupted edit removes only its orphan PNG and leaves the original available for manual retry', async (t) => {
+  const dataDirectory = mkdtempSync(join(tmpdir(), 'picgen-test-'))
+  t.after(() => rmSync(dataDirectory, { recursive: true, force: true }))
+  let creationId: string
+  let sourceVersionId: string
+  {
+    using store = openWorkspaceStore(dataDirectory)
+    const app = createApp(store, async () => candidatePngs)
+    const { creation } = await (await app.request('/api/creations', json('POST', {
+      requestId: randomUUID(), prompt: '原作',
+    }))).json()
+    creationId = creation.id
+    sourceVersionId = creation.candidates[1].id
+    await app.request(`/api/creations/${creationId}/selection`, json('PUT', { versionId: sourceVersionId }))
+  }
+  const imageDirectory = join(dataDirectory, 'images')
+  const originalFiles = readdirSync(imageDirectory)
+  const editPath = `/api/creations/${creationId}/edits`
+  const submission = { requestId: randomUUID(), sourceVersionId, prompt: '  本轮原文。\n重启后继续。  ' }
+  const serverModule = new URL('../server/http.ts', import.meta.url).href
+  const child = spawn(process.execPath, ['--input-type=module', '--eval', `
+    import { startServer } from ${JSON.stringify(serverModule)}
+    const server = await startServer({
+      dataDirectory: process.argv[1], port: 0, serveFrontend: false,
+      editImage() {
+        process.send('running')
+        return new Promise(() => {})
+      }
+    })
+    process.send(server.url)
+  `, dataDirectory], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] })
+  const exited = once(child, 'exit')
+  try {
+    const [url] = await Promise.race([once(child, 'message'), exited])
+    assert.equal(typeof url, 'string')
+    const running = once(child, 'message')
+    const editing = fetch(new URL(editPath, url), json('POST', submission))
+    const message = await Promise.race([running, editing, exited])
+    assert.ok(Array.isArray(message) && message[0] === 'running')
+    const disconnected = assert.rejects(editing)
+    writeFileSync(join(imageDirectory, `${submission.requestId}-edit.png`), candidatePngs[0])
+    child.kill('SIGKILL')
+    await disconnected
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+    await exited
+  }
+
+  let resultVersionId: string
+  {
+    let calls = 0
+    using store = openWorkspaceStore(dataDirectory)
+    const app = createApp(store, undefined, async () => {
+      calls++
+      return [candidatePngs[0]]
+    })
+    const state = await (await app.request('/api/workspace')).json()
+    assert.equal(state.request.kind, 'edit')
+    assert.equal(state.request.id, submission.requestId)
+    assert.equal(state.request.sourceVersionId, sourceVersionId)
+    assert.equal(state.request.status, 'interrupted')
+    assert.equal(state.request.error, '上次生成中断。')
+    assert.equal(state.creation.currentBaseVersionId, sourceVersionId)
+    assert.equal(state.creation.pendingVersionId, null)
+    assert.equal(state.creation.instruction, submission.prompt)
+    assert.deepEqual(readdirSync(imageDirectory), originalFiles)
+    const repeated = await app.request(editPath, json('POST', submission))
+    assert.equal((await repeated.json()).request.status, 'interrupted')
+    assert.equal(calls, 0)
+    const retry = await app.request(editPath, json('POST', { ...submission, requestId: randomUUID() }))
+    assert.equal(retry.status, 201)
+    resultVersionId = (await retry.json()).creation.pendingVersionId
+    assert.equal(calls, 1)
+  }
+
+  using store = openWorkspaceStore(dataDirectory)
+  const restored = store.read()
+  assert.equal(restored.request?.status, 'completed')
+  assert.equal(restored.creation?.pendingVersionId, resultVersionId)
+  assert.equal(restored.creation?.currentBaseVersionId, sourceVersionId)
+  assert.equal(restored.creation?.versions.length, 3)
+  assert.equal(readdirSync(imageDirectory).length, 3)
 })
 
 function request(update: Record<string, unknown>) {

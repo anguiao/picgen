@@ -17,12 +17,22 @@ export interface CandidateVersion {
   choice: typeof candidateChoices[number]
 }
 
+export type CreationVersion = { id: string; prompt: string } & (
+  | { choice: CandidateVersion['choice']; number: null; parentVersionId: null; status: 'candidate' }
+  | { choice: null; number: number; parentVersionId: string; status: 'pending' | 'adopted' | 'rejected' }
+)
+
 export interface Creation {
   id: string
   prompt: string
   candidates: CandidateVersion[]
   selectedCandidateId: string | null
   currentBaseVersionId: string | null
+  pendingVersionId: string | null
+  versions: CreationVersion[]
+  instruction: string
+  viewedVersionId: string | null
+  editDraftVersion: DraftVersion
 }
 
 export interface CandidateSubmission {
@@ -31,14 +41,36 @@ export interface CandidateSubmission {
   draftVersion?: DraftVersion
 }
 
-export interface GenerationRequest {
+export interface EditSubmission extends CandidateSubmission {
+  sourceVersionId: string
+}
+
+export interface CreationViewUpdate {
+  instruction?: string
+  viewedVersionId?: string | null
+  draftVersion?: DraftVersion
+}
+
+export interface EditDecision {
+  versionId: string
+  decision: 'adopt' | 'revise'
+}
+
+interface RequestState {
   id: string
-  kind: 'creation'
   prompt: string
   status: 'running' | 'completed' | 'failed' | 'interrupted'
-  creationId: string | null
   error: string | null
 }
+
+export type CreationRequest = RequestState & { kind: 'creation'; creationId: string | null }
+export type EditRequest = RequestState & {
+  kind: 'edit'
+  creationId: string
+  sourceVersionId: string
+  resultVersionId: string | null
+}
+export type GenerationRequest = CreationRequest | EditRequest
 
 export interface Workspace {
   creation: Creation | null

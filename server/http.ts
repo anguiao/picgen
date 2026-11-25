@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { serve } from '@hono/node-server'
 import { serveStatic } from '@hono/node-server/serve-static'
 import { createApp } from './app.ts'
-import type { GenerateCandidates } from './openai-images.ts'
+import type { EditImage, GenerateCandidates } from './openai-images.ts'
 import { openWorkspaceStore } from './workspace-store.ts'
 
 interface ServerOptions {
@@ -14,6 +14,7 @@ interface ServerOptions {
   port?: number
   serveFrontend: boolean
   generateCandidates?: GenerateCandidates
+  editImage?: EditImage
 }
 
 export async function startServer({
@@ -21,6 +22,7 @@ export async function startServer({
   port = Number(process.env.PICGEN_PORT ?? 3000),
   serveFrontend,
   generateCandidates,
+  editImage,
 }: ServerOptions) {
   const frontend = fileURLToPath(new URL('../dist', import.meta.url))
   if (serveFrontend && !existsSync(join(frontend, 'index.html'))) {
@@ -28,7 +30,7 @@ export async function startServer({
   }
 
   const store = openWorkspaceStore(dataDirectory)
-  const app = createApp(store, generateCandidates)
+  const app = createApp(store, generateCandidates, editImage)
   if (serveFrontend) {
     app.get('/', serveStatic({ root: frontend, path: 'index.html' }))
     app.get('/assets/*', serveStatic({ root: frontend }))

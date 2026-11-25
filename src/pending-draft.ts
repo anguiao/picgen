@@ -1,27 +1,20 @@
 import { isDraftVersion, promptLimit, type DraftEdit } from '../shared/workspace.ts'
 
-const key = 'picgen.pendingDraft'
-
-export function readPendingDraft() {
-  return withStorage(read)
+export function pendingDraft(key: string) {
+  return {
+    read: () => withStorage((storage) => read(storage, key)),
+    write: (edit: DraftEdit) => withStorage((storage) => storage.setItem(key, JSON.stringify(edit))),
+    clear: (edit: DraftEdit) => withStorage((storage) => {
+      const current = read(storage, key)
+      if (current?.draftVersion.id === edit.draftVersion.id &&
+          current.draftVersion.revision === edit.draftVersion.revision && current.prompt === edit.prompt) {
+        storage.removeItem(key)
+      }
+    }),
+  }
 }
 
-export function writePendingDraft(edit: DraftEdit) {
-  withStorage((storage) => storage.setItem(key, JSON.stringify(edit)))
-}
-
-export function clearPendingDraft(edit: DraftEdit) {
-  withStorage((storage) => {
-    const current = read(storage)
-    if (current?.draftVersion.id === edit.draftVersion.id &&
-        current.draftVersion.revision === edit.draftVersion.revision &&
-        current.prompt === edit.prompt) {
-      storage.removeItem(key)
-    }
-  })
-}
-
-function read(storage: Storage): DraftEdit | undefined {
+function read(storage: Storage, key: string): DraftEdit | undefined {
   const item = storage.getItem(key)
   if (item === null) return
   const value: unknown = JSON.parse(item)

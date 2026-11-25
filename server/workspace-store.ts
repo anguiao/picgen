@@ -8,6 +8,12 @@ import {
   type CandidateSubmission,
   type CandidateVersion,
   type Creation,
+  type CreationRequest,
+  type CreationVersion,
+  type CreationViewUpdate,
+  type EditDecision,
+  type EditRequest,
+  type EditSubmission,
   type GenerationRequest,
   type Workspace,
   type WorkspaceUpdate,
@@ -50,8 +56,17 @@ function createWorkspaceStore(database: DatabaseSync, imageDirectory: string) {
 
   transaction(() => {
     initialize(database)
-    const abandoned = database.prepare("SELECT id FROM generation_requests WHERE status = 'running'").all()
-    for (const request of abandoned) removeCandidateFiles(request.id as string)
+    const abandoned = database.prepare("SELECT id, kind FROM generation_requests WHERE status = 'running'").all() as
+      Array<Pick<GenerationRequest, 'id' | 'kind'>>
+    for (const request of abandoned) {
+      const filenames = request.kind === 'edit'
+        ? [editFilename(request.id)]
+        : candidateChoices.map((choice) => candidateFilename(request.id, choice))
+      for (const filename of filenames) {
+        const path = join(imageDirectory, filename)
+        if (lstatSync(path, { throwIfNoEntry: false })?.isFile()) rmSync(path, { force: true })
+      }
+    }
     database.prepare(`
       UPDATE generation_requests SET status = 'interrupted', error = '上次生成中断。'
       WHERE status = 'running'
@@ -82,9 +97,11 @@ function createWorkspaceStore(database: DatabaseSync, imageDirectory: string) {
       AND (draft_revision < :revision OR (draft_revision = :revision AND new_prompt = :prompt))
   `)
   const selectRequest = database.prepare(`
-    SELECT id, kind, prompt, status, creation_id AS creationId, error FROM generation_requests WHERE id = ?
+    SELECT id, kind, prompt, status, creation_id AS creationId, error,
+           source_version_id AS sourceVersionId, result_version_id AS resultVersionId
+    FROM generation_requests WHERE id = ?
   `)
-  const findRunningRequest = database.prepare("SELECT 1 FROM generation_requests WHERE status = 'running'")
+  const findRunningRequest = database.prepare("SELECT kind FROM generation_requests WHERE status = 'running'")
   const insertRequest = database.prepare(`
     INSERT INTO generation_requests (id, kind, prompt, status) VALUES (?, 'creation', ?, 'running')
   `)
@@ -98,25 +115,54 @@ function createWorkspaceStore(database: DatabaseSync, imageDirectory: string) {
     INSERT INTO versions (id, creation_id, filename, ordinal, prompt, candidate_choice)
     VALUES (?, ?, ?, ?, ?, ?)
   `)
+  const insertEditRequest = database.prepare(`
+    INSERT INTO generation_requests (id, kind, prompt, status, creation_id, source_version_id)
+    VALUES (?, 'edit', ?, 'running', ?, ?)
+  `)
+  const insertEditVersion = database.prepare(`
+    INSERT INTO versions (id, creation_id, filename, ordinal, prompt, parent_version_id, adoption_status)
+    VALUES (?, :creationId, ?, (SELECT MAX(ordinal) + 1 FROM versions WHERE creation_id = :creationId), ?, ?, 'pending')
+  `)
   const switchCreation = database.prepare(`
     UPDATE workspace SET active_creation_id = ?, new_prompt = NULL, draft_id = ?, draft_revision = 0 WHERE id = 1
   `)
   const completeRequest = database.prepare(`
-    UPDATE generation_requests SET status = 'completed', creation_id = ? WHERE id = ? AND status = 'running'
+    UPDATE generation_requests SET status = 'completed', creation_id = ?, result_version_id = ?
+    WHERE id = ? AND status = 'running'
   `)
   const failRequest = database.prepare(`
     UPDATE generation_requests SET status = 'failed', error = ? WHERE id = ? AND status = 'running'
   `)
   const selectCreation = database.prepare(`
-    SELECT id, prompt, selected_candidate_id AS selectedCandidateId, current_base_version_id AS currentBaseVersionId
+    SELECT id, prompt, selected_candidate_id AS selectedCandidateId, current_base_version_id AS currentBaseVersionId,
+           pending_version_id AS pendingVersionId, edit_instruction AS instruction, viewed_version_id AS viewedVersionId,
+           COALESCE(edit_draft_id, id) AS editDraftId, edit_draft_revision AS editDraftRevision
     FROM creations WHERE id = ?
   `)
-  const selectCandidates = database.prepare(`
-    SELECT id, candidate_choice AS choice FROM versions
-    WHERE creation_id = ? AND candidate_choice IS NOT NULL ORDER BY ordinal
+  const selectVersions = database.prepare(`
+    SELECT id, prompt, candidate_choice AS choice,
+           CASE WHEN candidate_choice IS NULL THEN ordinal - 2 END AS number,
+           parent_version_id AS parentVersionId, COALESCE(adoption_status, 'candidate') AS status
+    FROM versions WHERE creation_id = ? ORDER BY ordinal
   `)
+  const selectEditRequest = database.prepare('SELECT edit_request_id FROM creations WHERE id = ?')
   const saveSelection = database.prepare(`
     UPDATE creations SET selected_candidate_id = ?, current_base_version_id = ? WHERE id = ?
+  `)
+  const stageEdit = database.prepare(`
+    UPDATE creations SET edit_instruction = ?, edit_draft_id = ?, edit_draft_revision = 0,
+                         edit_request_id = ?, viewed_version_id = NULL WHERE id = ?
+  `)
+  const publishEdit = database.prepare(`
+    UPDATE creations SET pending_version_id = ? WHERE id = ?
+  `)
+  const saveDecision = database.prepare(`
+    UPDATE creations SET current_base_version_id = ?, pending_version_id = NULL, edit_instruction = ?,
+                         edit_draft_id = ?, edit_draft_revision = 0, viewed_version_id = NULL WHERE id = ?
+  `)
+  const saveAdoption = database.prepare('UPDATE versions SET adoption_status = ? WHERE id = ?')
+  const saveCreationView = database.prepare(`
+    UPDATE creations SET edit_instruction = ?, edit_draft_revision = ?, viewed_version_id = ? WHERE id = ?
   `)
   const selectImage = database.prepare('SELECT filename FROM versions WHERE id = ?')
 
@@ -124,36 +170,63 @@ function createWorkspaceStore(database: DatabaseSync, imageDirectory: string) {
     return `${requestId}-${choice}.png`
   }
 
-  function removeCandidateFiles(requestId: string) {
-    for (const choice of candidateChoices) {
-      const path = join(imageDirectory, candidateFilename(requestId, choice))
-      const entry = lstatSync(path, { throwIfNoEntry: false })
-      if (entry?.isFile()) rmSync(path, { force: true })
-    }
+  function editFilename(requestId: string) {
+    return `${requestId}-edit.png`
   }
 
   function getCreation(id: string): Creation | null {
-    const creation = selectCreation.get(id) as Omit<Creation, 'candidates'> | undefined
-    if (!creation) return null
-    const candidates = selectCandidates.all(id).map((row) => ({
-      id: row.id as string,
-      choice: row.choice as CandidateVersion['choice'],
-    }))
-    return { ...creation, candidates }
+    const row = selectCreation.get(id) as (Omit<Creation, 'candidates' | 'versions' | 'editDraftVersion'> & {
+      editDraftId: string
+      editDraftRevision: number
+    }) | undefined
+    if (!row) return null
+    const { editDraftId, editDraftRevision, ...creation } = row
+    const versions = selectVersions.all(id).map((version) => ({ ...version })) as CreationVersion[]
+    const candidates = versions.filter((version) => version.status === 'candidate').map(({ id, choice }) => ({ id, choice }))
+    return { ...creation, candidates, versions, editDraftVersion: { id: editDraftId, revision: editDraftRevision } }
   }
 
   function getRequest(id: string) {
-    const row = selectRequest.get(id) as GenerationRequest | undefined
-    return row && { ...row }
+    const row = selectRequest.get(id) as (CreationRequest & { sourceVersionId: null; resultVersionId: null }) | EditRequest | undefined
+    if (row?.kind === 'edit') return { ...row }
+    if (row) {
+      const { sourceVersionId, resultVersionId, ...request } = row
+      return request
+    }
   }
 
   function read(): Workspace {
     const row = select.get()!
+    const creation = row.active_creation_id === null ? null : getCreation(row.active_creation_id as string)
+    const editRequestId = creation && row.new_prompt === null ? selectEditRequest.get(creation.id)!.edit_request_id : null
+    const requestId = editRequestId ?? row.generation_request_id
     return {
-      creation: row.active_creation_id === null ? null : getCreation(row.active_creation_id as string),
+      creation,
       newDraft: row.new_prompt === null ? null : { prompt: row.new_prompt as string },
       draftVersion: { id: row.draft_id as string, revision: row.draft_revision as number },
-      request: row.generation_request_id === null ? null : getRequest(row.generation_request_id as string)!,
+      request: requestId === null ? null : getRequest(requestId as string)!,
+    }
+  }
+
+  async function saveImages(files: { filename: string; image: Uint8Array }[], register: () => void) {
+    const createdPaths: string[] = []
+    try {
+      for (const file of files) {
+        const path = join(imageDirectory, file.filename)
+        await using output = await open(path, 'wx')
+        createdPaths.push(path)
+        await output.writeFile(file.image)
+      }
+      transaction(register)
+    } catch (error) {
+      for (const path of createdPaths) rmSync(path, { force: true })
+      throw error
+    }
+  }
+
+  function markCompleted(creationId: string, requestId: string, versionId: string | null) {
+    if (!completeRequest.run(creationId, versionId, requestId).changes) {
+      throw new Error('The generation request is no longer running')
     }
   }
 
@@ -200,7 +273,36 @@ function createWorkspaceStore(database: DatabaseSync, imageDirectory: string) {
 
         insertRequest.run(submission.requestId, submission.prompt)
         stageSubmission.run(submission.prompt, draft?.revision ?? 0, submission.requestId)
-        return { started: true, request: getRequest(submission.requestId)! } as const
+        return { started: true, request: getRequest(submission.requestId) as CreationRequest } as const
+      })
+    },
+    beginEdit(creationId: string, submission: EditSubmission) {
+      return transaction(() => {
+        const existing = getRequest(submission.requestId)
+        if (existing) {
+          if (existing.kind !== 'edit' || existing.prompt !== submission.prompt ||
+              existing.creationId !== creationId || existing.sourceVersionId !== submission.sourceVersionId) {
+            return { error: '该请求编号已用于另一轮生成。', status: 409 } as const
+          }
+          return { started: false, request: existing } as const
+        }
+        const creation = getCreation(creationId)
+        if (!creation) return { error: '找不到这次创作。', status: 404 } as const
+        const state = select.get()!
+        if (state.active_creation_id !== creationId || state.new_prompt !== null ||
+            creation.currentBaseVersionId !== submission.sourceVersionId) {
+          return { error: '本轮底图已有更新。', status: 409 } as const
+        }
+        if (findRunningRequest.get()) return { error: '工作区正在生成图片。', status: 409 } as const
+        if (creation.pendingVersionId) return { error: '请先决定是否采用上一轮修改稿。', status: 409 } as const
+        const draft = submission.draftVersion
+        if (draft && (draft.id !== creation.editDraftVersion.id || draft.revision < creation.editDraftVersion.revision ||
+            (draft.revision === creation.editDraftVersion.revision && submission.prompt !== creation.instruction))) {
+          return { error: '修改意见已有更新。', status: 409 } as const
+        }
+        insertEditRequest.run(submission.requestId, submission.prompt, creationId, submission.sourceVersionId)
+        stageEdit.run(submission.prompt, randomUUID(), submission.requestId, creationId)
+        return { started: true, request: getRequest(submission.requestId) as EditRequest } as const
       })
     },
     generationResult(id: string) {
@@ -211,33 +313,30 @@ function createWorkspaceStore(database: DatabaseSync, imageDirectory: string) {
         workspace: read(),
       }
     },
-    async completeCandidateGeneration(request: GenerationRequest, images: Uint8Array[]) {
-      const files = candidateChoices.map((choice) => ({
+    async completeCandidateGeneration(request: CreationRequest, images: Uint8Array[]) {
+      const files = candidateChoices.map((choice, index) => ({
         choice,
         filename: candidateFilename(request.id, choice),
+        image: images[index],
       }))
-      const createdPaths: string[] = []
-      try {
-        for (const [index, file] of files.entries()) {
-          const path = join(imageDirectory, file.filename)
-          await using output = await open(path, 'wx')
-          createdPaths.push(path)
-          await output.writeFile(images[index])
-        }
+      await saveImages(files, () => {
         const creationId = randomUUID()
-        transaction(() => {
-          insertCreation.run(creationId, request.prompt)
-          for (const [index, file] of files.entries()) {
-            insertVersion.run(randomUUID(), creationId, file.filename, index + 1, request.prompt, file.choice)
-          }
-          const result = completeRequest.run(creationId, request.id)
-          if (!result.changes) throw new Error('The generation request is no longer running')
-          switchCreation.run(creationId, randomUUID())
-        })
-      } catch (error) {
-        for (const path of createdPaths) rmSync(path, { force: true })
-        throw error
-      }
+        insertCreation.run(creationId, request.prompt)
+        for (const [index, file] of files.entries()) {
+          insertVersion.run(randomUUID(), creationId, file.filename, index + 1, request.prompt, file.choice)
+        }
+        markCompleted(creationId, request.id, null)
+        switchCreation.run(creationId, randomUUID())
+      })
+    },
+    async completeEdit(request: EditRequest, image: Uint8Array) {
+      const filename = editFilename(request.id)
+      const versionId = randomUUID()
+      await saveImages([{ filename, image }], () => {
+        insertEditVersion.run({ creationId: request.creationId }, versionId, filename, request.prompt, request.sourceVersionId)
+        publishEdit.run(versionId, request.creationId)
+        markCompleted(request.creationId, request.id, versionId)
+      })
     },
     failGeneration(id: string, reason: string) {
       failRequest.run(reason, id)
@@ -252,6 +351,44 @@ function createWorkspaceStore(database: DatabaseSync, imageDirectory: string) {
         if (creation.selectedCandidateId !== null) return { error: '这次创作已选定底图。', status: 409 } as const
         saveSelection.run(versionId, versionId, creationId)
         return { creation: { ...creation, selectedCandidateId: versionId, currentBaseVersionId: versionId } } as const
+      })
+    },
+    updateCreationView(creationId: string, change: CreationViewUpdate) {
+      return transaction(() => {
+        const creation = getCreation(creationId)
+        if (!creation) return { error: '找不到这次创作。', status: 404 } as const
+        if (select.get()!.active_creation_id !== creationId) return { error: '当前创作已有更新。', status: 409 } as const
+        const { instruction, viewedVersionId, draftVersion } = change
+        if (viewedVersionId && !creation.versions.some(({ id }) => id === viewedVersionId)) {
+          return { error: '这张图不属于该创作。', status: 404 } as const
+        }
+        const draft = creation.editDraftVersion
+        if (instruction !== undefined) {
+          if (!creation.currentBaseVersionId || creation.pendingVersionId || findRunningRequest.get()?.kind === 'edit' ||
+              (draftVersion && (draftVersion.id !== draft.id || draftVersion.revision < draft.revision ||
+                (draftVersion.revision === draft.revision && instruction !== creation.instruction)))) {
+            return { error: '修改意见已有更新。', status: 409 } as const
+          }
+        }
+        saveCreationView.run(instruction ?? creation.instruction,
+          instruction === undefined ? draft.revision : draftVersion?.revision ?? draft.revision + 1,
+          viewedVersionId === undefined ? creation.viewedVersionId : viewedVersionId, creationId)
+        return { workspace: read() } as const
+      })
+    },
+    decideEdit(creationId: string, { versionId, decision }: EditDecision) {
+      return transaction(() => {
+        const creation = getCreation(creationId)
+        if (!creation) return { error: '找不到这次创作。', status: 404 } as const
+        const state = select.get()!
+        if (state.active_creation_id !== creationId || state.new_prompt !== null || creation.pendingVersionId !== versionId) {
+          return { error: '待采用稿已有更新。', status: 409 } as const
+        }
+        const version = creation.versions.find(({ id }) => id === versionId)!
+        const adopt = decision === 'adopt'
+        saveAdoption.run(adopt ? 'adopted' : 'rejected', versionId)
+        saveDecision.run(adopt ? versionId : creation.currentBaseVersionId, adopt ? '' : version.prompt, randomUUID(), creationId)
+        return { workspace: read() } as const
       })
     },
     imagePath(id: string) {
@@ -311,6 +448,19 @@ function initialize(database: DatabaseSync) {
     database.exec(`
       ALTER TABLE workspace ADD COLUMN active_creation_id TEXT REFERENCES creations(id);
       ALTER TABLE workspace ADD COLUMN generation_request_id TEXT REFERENCES generation_requests(id);
+    `)
+  }
+  if (!database.prepare('PRAGMA table_info(creations)').all().some((column) => column.name === 'pending_version_id')) {
+    database.exec(`
+      ALTER TABLE creations ADD COLUMN pending_version_id TEXT REFERENCES versions(id);
+      ALTER TABLE creations ADD COLUMN viewed_version_id TEXT REFERENCES versions(id);
+      ALTER TABLE creations ADD COLUMN edit_instruction TEXT NOT NULL DEFAULT '';
+      ALTER TABLE creations ADD COLUMN edit_draft_id TEXT;
+      ALTER TABLE creations ADD COLUMN edit_draft_revision INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE creations ADD COLUMN edit_request_id TEXT REFERENCES generation_requests(id);
+      ALTER TABLE versions ADD COLUMN adoption_status TEXT CHECK (adoption_status IN ('pending', 'adopted', 'rejected'));
+      ALTER TABLE generation_requests ADD COLUMN source_version_id TEXT REFERENCES versions(id);
+      ALTER TABLE generation_requests ADD COLUMN result_version_id TEXT REFERENCES versions(id);
     `)
   }
   database.prepare(`

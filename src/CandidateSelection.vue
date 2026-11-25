@@ -3,7 +3,7 @@ import { nextTick, ref } from 'vue'
 import type { CandidateVersion, Creation } from '../shared/workspace.ts'
 import { imageUrl } from './api.ts'
 
-const props = defineProps<{ creation: Creation; disabled: boolean }>()
+defineProps<{ creation: Creation; disabled: boolean; compact: boolean }>()
 const emit = defineEmits<{ select: [versionId: string] }>()
 const preview = ref<CandidateVersion>()
 const dialog = ref<HTMLDialogElement>()
@@ -18,18 +18,12 @@ function choosePreview() {
   emit('select', preview.value!.id)
   dialog.value!.close()
 }
-
-function label(candidate: CandidateVersion) {
-  return candidate.id === props.creation.currentBaseVersionId
-    ? `当前底图 · 候选 ${candidate.choice}`
-    : `候选 ${candidate.choice}`
-}
 </script>
 
 <template>
   <p v-if="!creation.selectedCandidateId" class="creation-prompt">{{ creation.prompt }}</p>
 
-  <div class="candidate-grid">
+  <div class="candidate-grid" :class="{ compact }">
     <figure v-for="candidate in creation.candidates" :key="candidate.id" class="candidate">
       <button
         type="button"
@@ -41,7 +35,7 @@ function label(candidate: CandidateVersion) {
         <span aria-hidden="true">↗</span>
       </button>
       <figcaption>
-        <span>{{ label(candidate) }}</span>
+        <span>候选 {{ candidate.choice }}</span>
         <button
           v-if="!creation.selectedCandidateId"
           type="button"
@@ -85,6 +79,11 @@ function label(candidate: CandidateVersion) {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: clamp(8px, 3vw, 22px);
+}
+
+.candidate-grid.compact {
+  grid-template-columns: repeat(2, minmax(0, 115px));
+  margin-top: 24px;
 }
 
 .candidate {
