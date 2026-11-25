@@ -180,7 +180,8 @@ async function runEdit(store: WorkspaceStore, edit: EditImage, request: EditRequ
     return
   }
   if (output.width !== dimensions.width || output.height !== dimensions.height) {
-    store.failGeneration(request.id, '修改稿的尺寸与本轮底图不一致。')
+    store.failGeneration(request.id,
+      `修改稿的尺寸与本轮底图不一致（底图 ${dimensions.width}×${dimensions.height}，修改稿 ${output.width}×${output.height}）。`)
     return
   }
   try {

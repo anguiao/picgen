@@ -66,7 +66,7 @@ Hono 声明路由的输入和返回类型，Vue 通过 `hono/client` 复用这�
 
 ### 图像调用与持久化
 
-OpenAI API 密钥由 Hono 进程从运行环境读取。Flare（`gpt-image-2.6-flare`）根据描述生成两张候选。用户可以直接写「竖版海报」或「方形头像」，初次生成由模型依据描述选择画幅。精修时，Hono 按 `sourceVersionId` 读取当前底图，将源 PNG 和本轮修改意见交给 Sunburst（`gpt-image-2.6-sunburst`），并将输出宽高设为源图的实际像素尺寸。[OpenAI 图像提示指南](https://developers.openai.com/api/docs/guides/image-prompting) · [图像生成与输出尺寸](https://developers.openai.com/api/docs/guides/image-generation)
+OpenAI API 密钥由 Hono 进程从运行环境读取。Flare（`gpt-image-2.6-flare`）根据描述生成两张候选。用户可以直接写「竖版海报」或「方形头像」，初次生成由模型依据描述选择画幅。精修时，Hono 按 `sourceVersionId` 读取当前底图，将原始 PNG 和本轮修改意见交给 Sunburst（`gpt-image-2.6-sunburst`）。源图宽高符合显式尺寸限制时提交实际宽高，其余尺寸使用 `size=auto`。每轮调用一次图像 API，只登记与底图像素宽高完全一致的原始 PNG。[OpenAI 图像提示指南](https://developers.openai.com/api/docs/guides/image-prompting) · [图像生成与输出尺寸](https://developers.openai.com/api/docs/guides/image-generation)
 
 服务端通过 Node.js 内置的 `node:sqlite` 访问数据库，数据库操作集中在存储模块。本机使用的 Node.js 26.13.0 可以直接加载该模块，官方将此版本的接口标为发布候选。[Node.js 26 SQLite 文档](https://nodejs.org/download/release/v26.13.0/docs/api/sqlite.html)
 
@@ -98,7 +98,7 @@ OpenAI API 密钥由 Hono 进程从运行环境读取。Flare（`gpt-image-2.6-f
 6. 分别在候选生成和精修生成期间关闭网页，保持 Hono 运行。生成中重开时显示等待状态，结果就绪后进入选图或待采用对照。再验证结果已保存但原页面未收到响应时重开，仍看到同一组候选或同一张待采用稿。两种情况下都没有额外的图像 API 调用。
 7. 从已有待采用稿的创作点「新建创作」。提交前返回，以及新候选生成失败后返回，都能继续原来的对照。两张新候选都保存后，刷新恢复新作的选图画面，版本树从新的 A、B 起步。旧作的 PNG 和版本记录仍可在本机数据目录中核对。
 8. 分别在首次打开和已有创作时，输入一段新建描述，提交前关页。重开时从原文继续填写，期间没有图像 API 调用。已有创作时点「返回当前创作」，还能回到此前的底图和待采用稿。
-9. 在描述里写「竖版海报」，核对候选生成请求包含这段描述并允许模型选择尺寸。选定一张候选，只修改背景色。核对修改稿的像素宽高与底图一致，采用后下载的文件与这张修改稿的原始 PNG 完全相同。
+9. 在描述里写「竖版海报」，核对候选生成请求包含这段描述并允许模型选择尺寸。选定一张候选，只修改背景色。可显式指定的尺寸应提交源图宽高，像 1448×1086 这类尺寸应只发送一次 `size=auto` 请求。核对修改稿的像素宽高与底图一致，采用后下载的文件与这张修改稿的原始 PNG 完全相同。若图像服务返回其他尺寸，应显示底图与返回图的像素宽高，并保留原底图和修改意见。
 10. 分别在生成候选和生成修改稿时停止本机服务。结果登记前中断，重启后应看到「上次生成中断」和原文，已有创作和底图仍可用，版本树中没有半组候选或未登记的修改稿。结果已登记但响应尚未送达时停止服务，重启后应看到完整候选或待采用稿。重启本身不会触发新的图像调用。
 
 ## 后续计划

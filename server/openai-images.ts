@@ -49,7 +49,7 @@ export function createImageGenerator(apiKey: string | undefined, request = fetch
 export function createImageEditor(apiKey: string | undefined, request = fetch): EditImage {
   return async ({ image, prompt, width, height }) => {
     const boundary = `picgen-${randomUUID()}`
-    const fields = { model: 'gpt-image-2.6-sunburst', prompt, n: '1', size: `${width}x${height}`, output_format: 'png' }
+    const fields = { model: 'gpt-image-2.6-sunburst', prompt, n: '1', size: editSize(width, height), output_format: 'png' }
     // FormData converts text line endings when serialized. Preserve the submitted instruction verbatim.
     const body = new Blob([
       ...Object.entries(fields).map(([name, value]) =>
@@ -66,6 +66,15 @@ export function createImageEditor(apiKey: string | undefined, request = fetch): 
     })
     return responseImages(response, '图像服务未返回修改稿。')
   }
+}
+
+function editSize(width: number, height: number) {
+  const longEdge = Math.max(width, height)
+  const shortEdge = Math.min(width, height)
+  const pixels = width * height
+  const supportsExplicitSize = width % 16 === 0 && height % 16 === 0 &&
+    longEdge <= 3840 && longEdge <= shortEdge * 3 && pixels >= 655_360 && pixels <= 8_294_400
+  return supportsExplicitSize ? `${width}x${height}` : 'auto'
 }
 
 function authorization(apiKey: string | undefined) {
@@ -93,6 +102,7 @@ async function responseError(response: Response) {
   const error = payload && typeof payload === 'object' && 'error' in payload && payload.error
   const summary = `图像服务请求失败（${response.status}）。`
   if (error && typeof error === 'object') {
+    if ('param' in error && error.param === 'size') return summary + '图像服务不接受本次请求的尺寸设置。'
     for (const key of ['code', 'type'] as const) {
       const value = (error as Record<string, unknown>)[key]
       const reason = typeof value === 'string' && errorReasons.get(value)

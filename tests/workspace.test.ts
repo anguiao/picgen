@@ -10,10 +10,10 @@ import { test } from 'node:test'
 import { crc32 } from 'node:zlib'
 import { createApp } from '../server/app.ts'
 import { startServer } from '../server/http.ts'
-import { createImageGenerator, ImageServiceError } from '../server/openai-images.ts'
+import { createImageEditor, createImageGenerator, ImageServiceError } from '../server/openai-images.ts'
 import { readPngDimensions } from '../server/png.ts'
 import { openWorkspaceStore } from '../server/workspace-store.ts'
-import { candidatePngs, portraitPng } from './candidate-pngs.ts'
+import { candidatePngs, portraitPng, solidPng } from './candidate-pngs.ts'
 
 test('the workspace saves an exact draft before a creation exists and restores it after reopening SQLite', async (t) => {
   const dataDirectory = mkdtempSync(join(tmpdir(), 'picgen-test-'))
@@ -486,7 +486,6 @@ test('reopening after a process crash interrupts the uncommitted batch and remov
 })
 
 test('the OpenAI editor uploads the exact source PNG and complete instruction as multipart', async () => {
-  const { createImageEditor } = await import('../server/openai-images.ts')
   const prompt = '  将背景改为雾蓝。\n保留原文。  '
   const edit = createImageEditor('test-key', async (url, options) => {
     assert.equal(url, 'https://api.openai.com/v1/images/edits')
@@ -501,11 +500,97 @@ test('the OpenAI editor uploads the exact source PNG and complete instruction as
     assert.deepEqual(Buffer.from(await image.arrayBuffer()), portraitPng)
     form.delete('image[]')
     assert.deepEqual(Object.fromEntries(form), {
-      model: 'gpt-image-2.6-sunburst', prompt, n: '1', size: '2x3', output_format: 'png',
+      model: 'gpt-image-2.6-sunburst', prompt, n: '1', size: 'auto', output_format: 'png',
     })
     return Response.json({ data: [{ b64_json: portraitPng.toString('base64') }] })
   })
   assert.deepEqual(await edit({ image: portraitPng, prompt, width: 2, height: 3 }), [portraitPng])
+})
+
+test('the OpenAI editor uses explicit dimensions only within the image service limits', async () => {
+  const sizes = [
+    { width: 1024, height: 640, size: '1024x640' },
+    { width: 1024, height: 624, size: 'auto' },
+    { width: 2160, height: 3840, size: '2160x3840' },
+    { width: 2176, height: 3840, size: 'auto' },
+    { width: 3840, height: 1280, size: '3840x1280' },
+    { width: 3856, height: 1296, size: 'auto' },
+    { width: 3072, height: 1008, size: 'auto' },
+    { width: 1025, height: 1024, size: 'auto' },
+    { width: 1024, height: 1025, size: 'auto' },
+  ]
+  const sentSizes: Array<FormDataEntryValue | null> = []
+  const edit = createImageEditor('test-key', async (url, options) => {
+    sentSizes.push((await new Request(url, options).formData()).get('size'))
+    return Response.json({ data: [] })
+  })
+  for (const { width, height } of sizes) {
+    await edit({ image: solidPng(width, height), prompt: '测试请求尺寸', width, height })
+  }
+  assert.deepEqual(sentSizes, sizes.map(({ size }) => size))
+})
+
+test('the OpenAI editor distinguishes size errors without exposing provider details or retrying', async () => {
+  const fakeKey = 'fake-credential-sent-to-the-provider'
+  let calls = 0
+  for (const [param, reason] of [['size', '图像服务不接受本次请求的尺寸设置。'], ['prompt', '图像服务判定输入或参数无效。']]) {
+    const edit = createImageEditor(fakeKey, async () => {
+      calls++
+      return Response.json({
+        error: { code: 'invalid_value', param, message: `raw server message with Authorization: Bearer ${fakeKey}` },
+      }, { status: 400 })
+    })
+    await assert.rejects(edit({ image: portraitPng, prompt: '测试错误处理', width: 2, height: 3 }), {
+      message: `图像服务请求失败（400）。${reason}`,
+    })
+  }
+  assert.equal(calls, 2)
+})
+
+test('a 1448x1086 candidate becomes a same-size pending edit with one auto request', async (t) => {
+  const dataDirectory = mkdtempSync(join(tmpdir(), 'picgen-test-'))
+  t.after(() => rmSync(dataDirectory, { recursive: true, force: true }))
+  using store = openWorkspaceStore(dataDirectory)
+  const width = 1448
+  const height = 1086
+  const source = solidPng(width, height)
+  const output = solidPng(width, height, 80)
+  const prompt = '  背景改为雾蓝。\n保留内容和构图。  '
+  const calls: { size: FormDataEntryValue | null; prompt: FormDataEntryValue | null; image: Buffer }[] = []
+  const edit = createImageEditor('test-key', async (url, options) => {
+    const form = await new Request(url, options).formData()
+    const image = form.get('image[]') as File
+    const size = form.get('size')
+    calls.push({ size, prompt: form.get('prompt'), image: Buffer.from(await image.arrayBuffer()) })
+    if (size !== 'auto') {
+      return Response.json({ error: { code: 'invalid_value', param: 'size' } }, { status: 400 })
+    }
+    return Response.json({ data: [{ b64_json: output.toString('base64') }] })
+  })
+  const app = createApp(store, async () => [candidatePngs[0], source], edit)
+  const { creation } = await (await app.request('/api/creations', json('POST', {
+    requestId: randomUUID(), prompt: '初始海报',
+  }))).json()
+  const path = `/api/creations/${creation.id}`
+  const sourceVersionId = creation.candidates[1].id
+  assert.equal((await app.request(`${path}/selection`, json('PUT', { versionId: sourceVersionId }))).status, 200)
+
+  const submission = { requestId: randomUUID(), sourceVersionId, prompt }
+  const response = await app.request(`${path}/edits`, json('POST', submission))
+  assert.equal(response.status, 201)
+  const result = await response.json()
+  assert.equal(result.creation.currentBaseVersionId, sourceVersionId)
+  const pending = result.creation.versions.at(-1)
+  assert.equal(result.creation.pendingVersionId, pending.id)
+  assert.equal(pending.parentVersionId, sourceVersionId)
+  assert.equal(pending.status, 'pending')
+  const png = await app.request(`/api/versions/${pending.id}/image`)
+  assert.equal(png.status, 200)
+  const saved = Buffer.from(await png.arrayBuffer())
+  assert.deepEqual(readPngDimensions(saved), { width, height })
+  assert.deepEqual(saved, output)
+  assert.equal((await app.request(`${path}/edits`, json('POST', submission))).status, 200)
+  assert.deepEqual(calls, [{ size: 'auto', prompt, image: source }])
 })
 
 test('edits are bound to the current base, deduplicated, and branch when a result is rejected', async (t) => {
@@ -625,7 +710,7 @@ test('failed edits preserve the current base and exact submitted instruction for
   db.exec(`CREATE TRIGGER reject_edit BEFORE INSERT ON versions WHEN NEW.parent_version_id IS NOT NULL
     BEGIN SELECT RAISE(ABORT, 'no edit inserts'); END;`)
 
-  for (const reason of [/拒绝本轮/, /一张修改稿/, /PNG/, /尺寸/, /保存/]) {
+  for (const reason of [/拒绝本轮/, /一张修改稿/, /PNG/, /尺寸.*底图 2×3.*修改稿 2×2/, /保存/]) {
     const submission = { requestId: randomUUID(), sourceVersionId, prompt }
     for (let attempt = 0; attempt < 2; attempt++) {
       const response = await app.request(`${path}/edits`, json('POST', submission))
