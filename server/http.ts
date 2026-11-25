@@ -6,18 +6,21 @@ import { fileURLToPath } from 'node:url'
 import { serve } from '@hono/node-server'
 import { serveStatic } from '@hono/node-server/serve-static'
 import { createApp } from './app.ts'
+import type { GenerateCandidates } from './openai-images.ts'
 import { openWorkspaceStore } from './workspace-store.ts'
 
 interface ServerOptions {
   dataDirectory?: string
   port?: number
   serveFrontend: boolean
+  generateCandidates?: GenerateCandidates
 }
 
 export async function startServer({
   dataDirectory = process.env.PICGEN_DATA_DIR ?? fileURLToPath(new URL('../data', import.meta.url)),
   port = Number(process.env.PICGEN_PORT ?? 3000),
   serveFrontend,
+  generateCandidates,
 }: ServerOptions) {
   const frontend = fileURLToPath(new URL('../dist', import.meta.url))
   if (serveFrontend && !existsSync(join(frontend, 'index.html'))) {
@@ -25,7 +28,7 @@ export async function startServer({
   }
 
   const store = openWorkspaceStore(dataDirectory)
-  const app = createApp(store)
+  const app = createApp(store, generateCandidates)
   if (serveFrontend) {
     app.get('/', serveStatic({ root: frontend, path: 'index.html' }))
     app.get('/assets/*', serveStatic({ root: frontend }))
@@ -34,7 +37,6 @@ export async function startServer({
   try {
     const server = serve({ fetch: app.fetch, hostname: '127.0.0.1', port })
     await once(server, 'listening')
-    server.once('close', () => store[Symbol.dispose]())
     const address = server.address() as AddressInfo
 
     return {
@@ -42,7 +44,12 @@ export async function startServer({
       async close() {
         const closed = once(server, 'close')
         server.close()
-        await closed
+        try {
+          await closed
+          await app.waitForGeneration()
+        } finally {
+          store[Symbol.dispose]()
+        }
       },
     }
   } catch (error) {

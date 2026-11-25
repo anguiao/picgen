@@ -1,18 +1,21 @@
 import { createServer, type ViteDevServer } from 'vite'
 import { startServer } from './http.ts'
+import type { GenerateCandidates } from './openai-images.ts'
 
 interface DevelopmentOptions {
   dataDirectory?: string
   apiPort?: number
   webPort?: number
+  generateCandidates?: GenerateCandidates
 }
 
 export async function startDevelopment({
   dataDirectory,
   apiPort,
   webPort = Number(process.env.PICGEN_WEB_PORT ?? 5173),
+  generateCandidates,
 }: DevelopmentOptions = {}) {
-  const api = await startServer({ dataDirectory, port: apiPort, serveFrontend: false })
+  const api = await startServer({ dataDirectory, port: apiPort, generateCandidates, serveFrontend: false })
   let frontend: ViteDevServer | undefined
 
   try {

@@ -1,10 +1,14 @@
 # PicGen
 
-PicGen 是一个在本机浏览器中运行的图片创作工作区。当前可填写新建描述，草稿会自动保存。刷新或关页重开后，输入框会恢复原文并聚焦。同一浏览器也会继续保存关页前尚未送达本机服务的最后一段编辑。
+PicGen 是一个在本机浏览器中运行的图片创作工作区。输入描述即可用 Flare 生成两张 PNG 候选，点图片放大预览，点「用 A 精修」或「用 B 精修」固定本次创作的底图。
+
+描述会自动保存。生成期间可以关闭网页，重新打开后会继续等待或显示已保存的候选。本机服务重启后，尚未保存的生成会标为中断，并保留原文供手动重试。两张新候选保存成功后，工作区才会切换到新作。
 
 ## 开发
 
 使用 Node.js 26 和 pnpm 11。
+
+生图需要有 Flare 模型访问权限的 OpenAI API 密钥。将其放到项目根目录的 `.env.local` 中，变量名为 `OPENAI_API_KEY`，也可以从运行环境传入。开发和日常模式都由本机服务读取密钥。
 
 ```sh
 pnpm install
@@ -22,7 +26,7 @@ pnpm start
 
 打开 [http://127.0.0.1:3000](http://127.0.0.1:3000)。此时同一个 Hono 进程提供页面和 API。
 
-开发和日常使用默认共用项目目录下的 `data/workspace.sqlite`。前端重新构建后，草稿仍可读取。可通过 `PICGEN_DATA_DIR` 指定其他数据目录，通过 `PICGEN_PORT` 和 `PICGEN_WEB_PORT` 分别调整 Hono 和 Vite 的端口。
+开发和日常使用默认共用项目目录下的 `data/workspace.sqlite` 和 `data/images/`。前端重新构建后，草稿、创作记录和 PNG 仍可读取。每个数据目录同一时间由一个 Hono 服务打开，开发和日常模式可以切换使用。可通过 `PICGEN_DATA_DIR` 指定其他数据目录，通过 `PICGEN_PORT` 和 `PICGEN_WEB_PORT` 分别调整 Hono 和 Vite 的端口。
 
 ```sh
 PICGEN_DATA_DIR=/tmp/picgen-dev PICGEN_PORT=4300 PICGEN_WEB_PORT=4173 pnpm dev
@@ -35,4 +39,4 @@ pnpm exec playwright install chromium --only-shell
 pnpm test
 ```
 
-`pnpm test:api` 验证 SQLite 重新打开后的草稿恢复和工作区的部分更新。`pnpm test:browser` 在开发模式中验证填写和刷新，然后用构建产物启动 Hono，在新浏览器页面验证草稿和焦点。两项测试均使用独立数据目录。
+`pnpm test:api` 验证草稿恢复、请求幂等、候选成组保存、服务重启恢复和固定选图。`pnpm test:browser` 用 Chromium 验证草稿恢复、关页恢复、放大预览和选图。两项测试均使用独立数据目录和受控图片，无需 OpenAI API 密钥。
