@@ -39,6 +39,9 @@ export function useDraft(
       return
     }
 
+    // A view response may have been sent before the latest save completed.
+    if (!locked && version && nextVersion?.id === version.id && nextVersion.revision < version.revision) return
+
     if (buffered) buffer.clear(buffered)
     queued = undefined
     version = nextVersion

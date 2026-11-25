@@ -2,9 +2,10 @@
 import { computed } from 'vue'
 import type { CreationVersion } from '../shared/workspace.ts'
 import { imageUrl } from './api.ts'
+import { versionLabel } from './version-label.ts'
 
 const props = defineProps<{ version: CreationVersion; context: string; downloadable?: boolean }>()
-const label = computed(() => `${props.context} · ${props.version.choice ? `候选 ${props.version.choice}` : `修改稿 ${props.version.number}`}`)
+const label = computed(() => `${props.context} · ${versionLabel(props.version)}`)
 const filename = computed(() => `PicGen-${props.version.choice ?? `v${props.version.number}`}.png`)
 </script>
 

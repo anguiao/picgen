@@ -3,7 +3,7 @@ import { nextTick, ref } from 'vue'
 import type { CandidateVersion, Creation } from '../shared/workspace.ts'
 import { imageUrl } from './api.ts'
 
-defineProps<{ creation: Creation; disabled: boolean; compact: boolean }>()
+defineProps<{ creation: Creation; disabled: boolean }>()
 const emit = defineEmits<{ select: [versionId: string] }>()
 const preview = ref<CandidateVersion>()
 const dialog = ref<HTMLDialogElement>()
@@ -21,9 +21,9 @@ function choosePreview() {
 </script>
 
 <template>
-  <p v-if="!creation.selectedCandidateId" class="creation-prompt">{{ creation.prompt }}</p>
+  <p class="creation-prompt">{{ creation.prompt }}</p>
 
-  <div class="candidate-grid" :class="{ compact }">
+  <div class="candidate-grid">
     <figure v-for="candidate in creation.candidates" :key="candidate.id" class="candidate">
       <button
         type="button"
@@ -37,7 +37,6 @@ function choosePreview() {
       <figcaption>
         <span>候选 {{ candidate.choice }}</span>
         <button
-          v-if="!creation.selectedCandidateId"
           type="button"
           class="primary"
           :disabled="disabled"
@@ -52,11 +51,8 @@ function choosePreview() {
       <h2 id="preview-title">候选 {{ preview.choice }} · 放大预览</h2>
       <img :src="imageUrl(preview.id)" :alt="`候选 ${preview.choice}`">
       <div class="preview-actions">
-        <button type="button" autofocus @click="dialog!.close()">
-          {{ creation.selectedCandidateId ? '返回精修' : '返回选图' }}
-        </button>
+        <button type="button" autofocus @click="dialog!.close()">返回选图</button>
         <button
-          v-if="!creation.selectedCandidateId"
           type="button"
           class="primary"
           :disabled="disabled"
@@ -79,11 +75,6 @@ function choosePreview() {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: clamp(8px, 3vw, 22px);
-}
-
-.candidate-grid.compact {
-  grid-template-columns: repeat(2, minmax(0, 115px));
-  margin-top: 24px;
 }
 
 .candidate {

@@ -5,6 +5,7 @@ import { api } from './api.ts'
 import CandidateSelection from './CandidateSelection.vue'
 import EditComparison from './EditComparison.vue'
 import ImageRefinement from './ImageRefinement.vue'
+import VersionTree from './VersionTree.vue'
 import { useDraft } from './use-draft.ts'
 
 const loadState = ref<'loading' | 'ready' | 'error'>('loading')
@@ -27,7 +28,13 @@ const pendingVersion = computed(() => {
   const version = creation.value?.versions.find(({ id }) => id === creation.value?.pendingVersionId)
   return version?.status === 'pending' ? version : undefined
 })
-const comparisonSource = computed(() => creation.value?.versions.find(({ id }) => id === pendingVersion.value?.parentVersionId))
+const historyVersion = computed(() => {
+  const viewedId = creation.value?.viewedVersionId
+  if (!currentBase.value || !viewedId || viewedId === pendingVersion.value?.id) return
+  return creation.value?.versions.find(({ id }) => id === viewedId)
+})
+const comparedVersion = computed(() => historyVersion.value ?? pendingVersion.value)
+const comparisonSource = computed(() => creation.value?.versions.find(({ id }) => id === comparedVersion.value?.parentVersionId))
 const title = computed(() => {
   if (isDraftOpen.value) return '新建创作'
   return creation.value?.selectedCandidateId ? '精修图片' : '选一张开始精修'
@@ -202,6 +209,33 @@ async function selectCandidate(versionId: string) {
   }
 }
 
+async function changeVersionView(versionId: string | null) {
+  if (action.value || isWaiting.value || !creation.value) return
+  const viewedVersionId = versionId === pendingVersion.value?.id ? null : versionId
+  if (viewedVersionId === creation.value.viewedVersionId) return
+  action.value = 'navigate'
+  actionError.value = ''
+  try {
+    const response = await api.creations[':id'].view.$patch({
+      param: { id: creation.value.id },
+      json: { viewedVersionId },
+    })
+    if (response.status === 409 || response.status === 404) {
+      const { error, workspace: next } = await response.json()
+      applyWorkspace(next)
+      actionError.value = error
+    } else {
+      if (!response.ok) throw new Error('Could not change the version view')
+      applyWorkspace(await response.json())
+    }
+  } catch {
+    actionError.value = '无法切换查看的版本，请重试。'
+  } finally {
+    action.value = undefined
+    saveDrafts()
+  }
+}
+
 async function decideEdit(decision: EditDecision) {
   if (action.value || isWaiting.value || !creation.value || !pendingVersion.value) return
   action.value = 'decide'
@@ -248,8 +282,8 @@ async function decideEdit(decision: EditDecision) {
     </div>
   </header>
 
-  <main class="workspace" aria-labelledby="workspace-title">
-    <h1 v-if="loadState !== 'ready' || isDraftOpen || !pendingVersion" id="workspace-title">{{ title }}</h1>
+  <main class="workspace" :class="{ 'with-history': !isDraftOpen && currentBase }" aria-labelledby="workspace-title">
+    <h1 v-if="loadState !== 'ready' || isDraftOpen" id="workspace-title">{{ title }}</h1>
 
     <template v-if="loadState === 'ready'">
       <p v-if="actionError" role="alert" class="workspace-error">{{ actionError }}</p>
@@ -285,31 +319,47 @@ async function decideEdit(decision: EditDecision) {
         </div>
       </div>
       <template v-else-if="creation">
-        <EditComparison
-          v-if="pendingVersion && comparisonSource"
-          :base="comparisonSource"
-          :pending="pendingVersion"
-          :disabled="!!action || isWaiting"
-          @decide="decideEdit"
-        />
-        <ImageRefinement
-          v-else-if="currentBase"
-          v-model="instruction"
-          :base="currentBase"
-          :disabled="!!action || isWaiting"
-          :waiting="isWaiting"
-          :error="editError"
-          :save-state="editSaveState"
-          @generate="(sourceVersionId) => generate({ kind: 'edit', sourceVersionId })"
-          @save="saveEditDraft"
-        />
-        <CandidateSelection
+        <VersionTree
+          v-if="currentBase"
           :key="creation.id"
           :creation="creation"
-          :disabled="!!action"
-          :compact="!!currentBase"
-          @select="selectCandidate"
+          :active-version-id="comparedVersion?.id ?? currentBase.id"
+          :path-label="historyVersion ? '正在回看' : pendingVersion ? '正在对照' : '当前底图'"
+          :disabled="!!action || isWaiting"
+          @view="changeVersionView"
         />
+        <div class="creation-stage">
+          <EditComparison
+            v-if="comparedVersion"
+            :base="comparisonSource"
+            :version="comparedVersion"
+            :return-label="historyVersion ? (pendingVersion ? '返回当前对照' : '返回当前精修') : undefined"
+            :disabled="!!action || isWaiting"
+            @decide="decideEdit"
+            @return="changeVersionView(null)"
+          />
+          <template v-else>
+            <h1 id="workspace-title">{{ title }}</h1>
+            <ImageRefinement
+              v-if="currentBase"
+              v-model="instruction"
+              :base="currentBase"
+              :disabled="!!action || isWaiting"
+              :waiting="isWaiting"
+              :error="editError"
+              :save-state="editSaveState"
+              @generate="(sourceVersionId) => generate({ kind: 'edit', sourceVersionId })"
+              @save="saveEditDraft"
+            />
+            <CandidateSelection
+              v-else
+              :key="creation.id"
+              :creation="creation"
+              :disabled="!!action"
+              @select="selectCandidate"
+            />
+          </template>
+        </div>
       </template>
     </template>
 
@@ -376,6 +426,16 @@ body {
   max-width: 800px;
   margin-inline: auto;
   padding: clamp(36px, 9vw, 98px) clamp(18px, 5vw, 38px) 48px;
+}
+
+.workspace.with-history {
+  max-width: 1080px;
+  padding-top: clamp(24px, 5vw, 52px);
+}
+
+.creation-stage {
+  max-width: 724px;
+  margin-inline: auto;
 }
 
 h1 {
