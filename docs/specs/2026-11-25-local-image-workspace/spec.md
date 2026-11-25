@@ -1,5 +1,5 @@
 ---
-status: approved
+status: implemented
 ---
 
 # PicGen 本地生图与精修
