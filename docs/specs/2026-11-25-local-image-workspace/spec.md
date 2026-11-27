@@ -49,6 +49,8 @@ flowchart LR
 
 开发时启动 Vite 和 Hono，Vite 将 `/api` 请求代理到本机服务。日常使用时先构建前端，再启动一个 Hono 进程。Hono 通过 `@hono/node-server` 监听 `127.0.0.1`，从同一个地址提供页面、API 和图片。SQLite 数据库和 PNG 存放在独立于前端构建产物的数据目录，重新构建页面后仍可读取原来的创作。[Vite 开发代理](https://vite.dev/config/server-options#server-proxy) · [Hono 的 Node.js 适配器与静态文件服务](https://hono.dev/docs/getting-started/nodejs)
 
+Hono 在进入路由前统一检查 `Host`。允许的主机名是 `127.0.0.1` 和 `localhost`，两者都可以带端口。其他主机名访问网页、静态资源、图片或 API 时均返回 `403`。
+
 ### 本机 API
 
 Hono 声明路由的输入和返回类型，Vue 通过 `hono/client` 复用这些类型。服务端在接口入口校验输入和版本归属。涉及待采用稿的决定带上具体版本 ID，只有它仍是当前待采用稿时才执行。[Hono RPC 文档](https://hono.dev/docs/guides/rpc)

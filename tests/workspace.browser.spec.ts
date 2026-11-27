@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { expect, test } from '@playwright/test'
 import { startDevelopment } from '../server/dev.ts'
@@ -43,6 +44,44 @@ test('a new browser page restores the saved description and focuses the input', 
   } finally {
     await reopened.close()
     await secondServer.close()
+  }
+})
+
+test('the HTTP entry checks Host before serving pages, assets, images or generation requests', async ({
+  page, request,
+}, testInfo) => {
+  let generationCalls = 0
+  const server = await startServer({
+    dataDirectory: testInfo.outputPath('data'), port: 0, serveFrontend: true,
+    async generateCandidates() {
+      generationCalls++
+      return candidatePngs
+    },
+  })
+  try {
+    await page.goto(server.url)
+    const scriptUrl = await page.locator('script[type="module"][src]').evaluate((script: HTMLScriptElement) => script.src)
+    const endpoint = `${server.url}/api/creations`
+    const created = await request.post(endpoint, {
+      headers: { host: `LOCALHOST:${new URL(server.url).port}` },
+      data: { requestId: randomUUID(), prompt: '本机图片' },
+    })
+    expect(created.status()).toBe(201)
+    const { creation } = await created.json()
+    const imageUrl = `${server.url}/api/versions/${creation.candidates[0].id}/image`
+    const unlisted = { host: 'localhost.invalid' }
+    for (const url of [server.url, scriptUrl, `${server.url}/api/workspace`, imageUrl]) {
+      expect((await request.get(url, { headers: { host: 'localhost' } })).status(), url).toBe(200)
+      expect((await request.get(url, { headers: unlisted })).status(), url).toBe(403)
+    }
+    const denied = await request.post(endpoint, {
+      headers: unlisted,
+      data: { requestId: randomUUID(), prompt: '测试请求' },
+    })
+    expect(denied.status()).toBe(403)
+    expect(generationCalls).toBe(1)
+  } finally {
+    await server.close()
   }
 })
 

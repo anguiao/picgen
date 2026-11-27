@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { serve } from '@hono/node-server'
 import { serveStatic } from '@hono/node-server/serve-static'
+import { Hono } from 'hono'
 import { createApp } from './app.ts'
 import type { EditImage, GenerateCandidates } from './openai-images.ts'
 import { openWorkspaceStore } from './workspace-store.ts'
@@ -30,7 +31,16 @@ export async function startServer({
   }
 
   const store = openWorkspaceStore(dataDirectory)
-  const app = createApp(store, generateCandidates, editImage)
+  const api = createApp(store, generateCandidates, editImage)
+  const app = new Hono()
+    .use('*', async (c, next) => {
+      const host = c.req.header('Host')
+      if (!host || !/^(?:127\.0\.0\.1|localhost)(?::\d+)?$/i.test(host)) {
+        return c.text('不支持此主机名。', 403)
+      }
+      await next()
+    })
+    .route('/', api)
   if (serveFrontend) {
     app.get('/', serveStatic({ root: frontend, path: 'index.html' }))
     app.get('/assets/*', serveStatic({ root: frontend }))
@@ -48,7 +58,7 @@ export async function startServer({
         server.close()
         try {
           await closed
-          await app.waitForGeneration()
+          await api.waitForGeneration()
         } finally {
           store[Symbol.dispose]()
         }
