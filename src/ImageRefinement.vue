@@ -6,13 +6,13 @@ import VersionImage from './VersionImage.vue'
 const props = defineProps<{
   base: CreationVersion
   disabled: boolean
-  waiting: boolean
+  generationStatus: string
   error: string | null
   saveState: 'idle' | 'saving' | 'saved' | 'error'
 }>()
 const instruction = defineModel<string>({ required: true })
 const emit = defineEmits<{ generate: [sourceVersionId: string]; save: [] }>()
-const status = computed(() => props.waiting ? '正在生成修改稿…' : ({
+const status = computed(() => props.generationStatus || ({
   idle: '修改意见会自动保存到本机',
   saving: '正在保存…',
   saved: '修改意见已保存',
@@ -33,10 +33,10 @@ const status = computed(() => props.waiting ? '正在生成修改稿…' : ({
         :disabled="disabled"
         aria-describedby="instruction-status"
       ></textarea>
-      <p v-if="error && !waiting" role="alert" class="workspace-error">{{ error }}</p>
+      <p v-if="error && !generationStatus" role="alert" class="workspace-error">{{ error }}</p>
       <div class="draft-footer">
-        <p id="instruction-status" role="status" :data-state="waiting ? undefined : saveState">{{ status }}</p>
-        <button v-if="saveState === 'error' && !waiting" type="button" @click="emit('save')">重试保存</button>
+        <p id="instruction-status" role="status" :data-state="generationStatus ? undefined : saveState">{{ status }}</p>
+        <button v-if="saveState === 'error' && !generationStatus" type="button" @click="emit('save')">重试保存</button>
       </div>
       <div class="draft-actions">
         <button type="button" class="primary" :disabled="disabled || !instruction.trim()" @click="emit('generate', base.id)">

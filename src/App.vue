@@ -12,6 +12,7 @@ const loadState = ref<'loading' | 'ready' | 'error'>('loading')
 const workspace = ref<Workspace>()
 const action = ref<'creation' | 'edit' | 'navigate' | 'select' | 'decide'>()
 const actionError = ref('')
+const unconfirmedRequestId = ref<string>()
 const editor = ref<HTMLTextAreaElement>()
 let pollTimer: number | undefined
 let mounted = true
@@ -20,7 +21,13 @@ const creation = computed(() => workspace.value?.creation)
 const activeRequest = computed(() => workspace.value?.request)
 const isDraftOpen = computed(() => !!workspace.value?.newDraft || !creation.value)
 const isServerGenerating = computed(() => activeRequest.value?.status === 'running')
-const isWaiting = computed(() => action.value === 'creation' || action.value === 'edit' || isServerGenerating.value)
+const isWaiting = computed(() => !!unconfirmedRequestId.value || isServerGenerating.value ||
+  action.value === 'creation' || action.value === 'edit')
+const generationStatus = computed(() => {
+  if (unconfirmedRequestId.value) return '正在重新连接本机服务，确认生成状态…'
+  if (!isWaiting.value) return ''
+  return isDraftOpen.value ? '正在生成两张候选…' : '正在生成修改稿…'
+})
 const draftError = computed(() => activeRequest.value?.kind === 'creation' ? activeRequest.value.error : null)
 const editError = computed(() => activeRequest.value?.kind === 'edit' ? activeRequest.value.error : null)
 const currentBase = computed(() => creation.value?.versions.find(({ id }) => id === creation.value?.currentBaseVersionId))
@@ -56,7 +63,7 @@ const editDraft = useDraft('picgen.pendingEdit', () => !!action.value || isWaiti
 const { value: prompt, saveState, save: saveDraft } = newDraft
 const { value: instruction, saveState: editSaveState, save: saveEditDraft } = editDraft
 
-const status = computed(() => isWaiting.value ? '正在生成两张候选…' : ({
+const status = computed(() => generationStatus.value || ({
   idle: '草稿会自动保存到本机',
   saving: '正在保存…',
   saved: '草稿已保存',
@@ -99,22 +106,26 @@ function applyWorkspace(state: Workspace) {
   if (isServerGenerating.value) pollWorkspace()
 }
 
-function pollWorkspace() {
+function pollWorkspace(delay = 600) {
   if (!mounted || pollTimer !== undefined) return
   pollTimer = window.setTimeout(async () => {
+    const state = await readWorkspace().catch(() => undefined)
     pollTimer = undefined
-    try {
-      const state = await readWorkspace()
-      if (mounted) applyWorkspace(state)
-    } catch {
-      pollWorkspace()
+    if (!mounted) return
+    if (!state) {
+      pollWorkspace(1500)
       return
     }
+    if (unconfirmedRequestId.value) {
+      if (state.request?.id !== unconfirmedRequestId.value) actionError.value = '未找到本次生成记录，可以重新提交。'
+      unconfirmedRequestId.value = undefined
+    }
+    applyWorkspace(state)
     if (!isServerGenerating.value) {
       saveDrafts()
       await focusDraft()
     }
-  }, 600)
+  }, delay)
 }
 
 async function focusDraft() {
@@ -152,13 +163,8 @@ async function generate(input: { kind: 'creation' } | { kind: 'edit'; sourceVers
       applyWorkspace((await response.json()).workspace)
     }
   } catch {
-    actionError.value = '无法确认生成请求，请检查本机服务。'
-    try {
-      applyWorkspace(await readWorkspace())
-      if (workspace.value?.request?.id === submission.requestId) actionError.value = ''
-    } catch {
-      // The local draft is available if the service cannot be reached.
-    }
+    unconfirmedRequestId.value = submission.requestId
+    pollWorkspace(0)
   } finally {
     action.value = undefined
     saveDrafts()
@@ -345,7 +351,7 @@ async function decideEdit(decision: EditDecision) {
               v-model="instruction"
               :base="currentBase"
               :disabled="!!action || isWaiting"
-              :waiting="isWaiting"
+              :generation-status="generationStatus"
               :error="editError"
               :save-state="editSaveState"
               @generate="(sourceVersionId) => generate({ kind: 'edit', sourceVersionId })"
