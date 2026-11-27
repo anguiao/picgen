@@ -84,7 +84,9 @@ test('the workspace saves an exact draft before a creation exists and restores i
     const updated = await app.request('/api/workspace', request({ prompt }))
     assert.equal(updated.status, 200)
 
-    const closed = await app.request('/api/workspace', request({ newCreationOpen: false }))
+    const closed = await app.request('/api/workspace', request({
+      newCreationOpen: false, draftVersion: (await updated.json()).draftVersion,
+    }))
     assert.equal(closed.status, 200)
     const closedState = await closed.json()
     assert.equal(closedState.newDraft, null)
@@ -113,7 +115,11 @@ test('late saves cannot replace a newer revision or restore a discarded draft', 
   assert.equal(stale.status, 409)
   assert.deepEqual((await stale.json()).workspace.newDraft, { prompt: latest.prompt })
 
-  const discarded = await app.request('/api/workspace', request({ newCreationOpen: false }))
+  assert.equal((await app.request('/api/workspace', request({ newCreationOpen: false }))).status, 400)
+  const oldDiscard = await app.request('/api/workspace', request({ newCreationOpen: false, draftVersion }))
+  assert.equal(oldDiscard.status, 409)
+  assert.deepEqual((await oldDiscard.json()).workspace.newDraft, { prompt: latest.prompt })
+  const discarded = await app.request('/api/workspace', request({ newCreationOpen: false, draftVersion: latest.draftVersion }))
   assert.equal(discarded.status, 200)
   const late = await app.request('/api/workspace', request({
     prompt: '仍在浏览器等待保存的草稿',
@@ -226,7 +232,7 @@ test('candidate generation is recorded before calling the provider, deduplicated
   assert.equal(changedReplay.status, 409)
   const other = await app.request('/api/creations', json('POST', { ...submission, requestId: randomUUID() }))
   assert.equal(other.status, 409)
-  assert.equal((await app.request('/api/workspace', request({ newCreationOpen: false }))).status, 409)
+  assert.equal((await app.request('/api/workspace', request({ newCreationOpen: false, draftVersion: during.draftVersion }))).status, 409)
 
   images.resolve(candidatePngs)
   const success = await first
@@ -304,7 +310,7 @@ test('a failed candidate batch keeps the original creation and cleans up its unp
   const repeatedFailure = await create(failedId, '新作的原文')
   assert.equal((await repeatedFailure.json()).request.status, 'failed')
   assert.equal(calls, 2)
-  const returned = await app.request('/api/workspace', request({ newCreationOpen: false }))
+  const returned = await app.request('/api/workspace', request({ newCreationOpen: false, draftVersion: store.read().draftVersion }))
   assert.equal(returned.status, 200)
   assert.deepEqual((await returned.json()).creation, oldCreation)
   assert.equal(store.read().newDraft, null)

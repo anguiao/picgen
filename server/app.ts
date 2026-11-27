@@ -4,6 +4,7 @@ import { validator } from 'hono/validator'
 import {
   candidateChoices,
   isDraftVersion,
+  isDraftWriteVersion,
   promptLimit,
   type CandidateSubmission,
   type CreationRequest,
@@ -193,7 +194,7 @@ function isCandidateSubmission(value: unknown): value is CandidateSubmission {
     'requestId' in value && isId(value.requestId) &&
     'prompt' in value && typeof value.prompt === 'string' && value.prompt.length <= promptLimit &&
     value.prompt.trim().length > 0 &&
-    (!('draftVersion' in value) || isDraftVersion(value.draftVersion))
+    (!('draftVersion' in value) || isDraftWriteVersion(value.draftVersion))
 }
 
 function isEditSubmission(value: unknown): value is EditSubmission {
@@ -205,7 +206,7 @@ function isViewUpdate(value: unknown): value is CreationViewUpdate {
   if (Object.keys(value).some((key) => key !== 'instruction' && key !== 'viewedVersionId' && key !== 'draftVersion')) return false
   return (!('instruction' in value) || (typeof value.instruction === 'string' && value.instruction.length <= promptLimit)) &&
     (!('viewedVersionId' in value) || value.viewedVersionId === null || isId(value.viewedVersionId)) &&
-    (!('draftVersion' in value) || ('instruction' in value && isDraftVersion(value.draftVersion)))
+    (!('draftVersion' in value) || ('instruction' in value && isDraftWriteVersion(value.draftVersion)))
 }
 
 function isEditDecision(value: unknown): value is EditDecision {
@@ -223,10 +224,9 @@ function isWorkspaceUpdate(value: unknown): value is WorkspaceUpdate {
   if ('prompt' in value && (typeof value.prompt !== 'string' || value.prompt.length > promptLimit)) {
     return false
   }
-  if ('draftVersion' in value && (!('prompt' in value) || !isDraftVersion(value.draftVersion))) {
-    return false
+  if ('newCreationOpen' in value && value.newCreationOpen === false) {
+    return !('prompt' in value) && 'draftVersion' in value && isDraftVersion(value.draftVersion)
   }
-  return !('newCreationOpen' in value) || (
-    typeof value.newCreationOpen === 'boolean' && (value.newCreationOpen || !('prompt' in value))
-  )
+  return (!('newCreationOpen' in value) || value.newCreationOpen === true) &&
+    (!('draftVersion' in value) || ('prompt' in value && isDraftWriteVersion(value.draftVersion)))
 }

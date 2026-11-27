@@ -334,7 +334,8 @@ for (const { title, discard } of pendingSaveScenarios) {
       await page.close()
 
       if (discard) {
-        const response = await context.request.patch(endpoint, { data: { newCreationOpen: false } })
+        const { draftVersion } = await (await context.request.get(endpoint)).json()
+        const response = await context.request.patch(endpoint, { data: { newCreationOpen: false, draftVersion } })
         expect(response.ok()).toBe(true)
       }
 

@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import { promptLimit, type EditDecision, type Workspace } from '../shared/workspace.ts'
+import { promptLimit, type EditDecision, type Workspace, type WorkspaceUpdate } from '../shared/workspace.ts'
 import { api } from './api.ts'
 import CandidateSelection from './CandidateSelection.vue'
 import EditComparison from './EditComparison.vue'
 import ImageRefinement from './ImageRefinement.vue'
 import VersionTree from './VersionTree.vue'
-import { useDraft } from './use-draft.ts'
+import { conflictMessage, useDraft } from './use-draft.ts'
 
 const loadState = ref<'loading' | 'ready' | 'error'>('loading')
 const workspace = ref<Workspace>()
@@ -49,17 +49,19 @@ const title = computed(() => {
 
 const newDraft = useDraft('picgen.pendingDraft', () => !!action.value || isWaiting.value, async (draft) => {
   const response = await api.workspace.$patch({ json: draft }, { init: { keepalive: true } })
-  if (response.status === 409) return (await response.json()).workspace
+  if (response.status === 409) return false
   if (!response.ok) throw new Error('Could not save the draft')
-}, applyWorkspace)
+  return true
+})
 const editDraft = useDraft('picgen.pendingEdit', () => !!action.value || isWaiting.value || !!pendingVersion.value, async (draft) => {
   const response = await api.creations[':id'].view.$patch({
     param: { id: creation.value!.id },
     json: { instruction: draft.prompt, draftVersion: draft.draftVersion },
   }, { init: { keepalive: true } })
-  if (response.status === 409) return (await response.json()).workspace
+  if (response.status === 409 || response.status === 404) return false
   if (!response.ok) throw new Error('Could not save the instruction')
-}, applyWorkspace)
+  return true
+})
 const { value: prompt, saveState, save: saveDraft } = newDraft
 const { value: instruction, saveState: editSaveState, save: saveEditDraft } = editDraft
 
@@ -68,6 +70,7 @@ const status = computed(() => generationStatus.value || ({
   saving: '正在保存…',
   saved: '草稿已保存',
   error: '保存失败',
+  conflict: conflictMessage,
 })[saveState.value])
 
 onMounted(loadWorkspace)
@@ -95,14 +98,14 @@ async function loadWorkspace() {
   await focusDraft()
 }
 
-function applyWorkspace(state: Workspace) {
+function applyWorkspace(state: Workspace, replaceDraft?: 'creation' | 'edit') {
   workspace.value = state
-  newDraft.restore(state.draftVersion, state.newDraft?.prompt, isServerGenerating.value)
+  newDraft.restore(state.draftVersion, state.newDraft?.prompt, isServerGenerating.value, replaceDraft === 'creation')
   const savedEdit = state.creation
   const savedInstruction = savedEdit && (savedEdit.instruction || savedEdit.editDraftVersion.revision)
     ? savedEdit.instruction : undefined
   const editLocked = !!savedEdit?.pendingVersionId || (isServerGenerating.value && state.request?.kind === 'edit')
-  editDraft.restore(savedEdit?.editDraftVersion, savedInstruction, editLocked)
+  editDraft.restore(savedEdit?.editDraftVersion, savedInstruction, editLocked, replaceDraft === 'edit')
   if (isServerGenerating.value) pollWorkspace()
 }
 
@@ -116,11 +119,12 @@ function pollWorkspace(delay = 600) {
       pollWorkspace(1500)
       return
     }
+    const recovered = state.request?.id === unconfirmedRequestId.value ? state.request?.kind : undefined
     if (unconfirmedRequestId.value) {
       if (state.request?.id !== unconfirmedRequestId.value) actionError.value = '未找到本次生成记录，可以重新提交。'
       unconfirmedRequestId.value = undefined
     }
-    applyWorkspace(state)
+    applyWorkspace(state, recovered)
     if (!isServerGenerating.value) {
       saveDrafts()
       await focusDraft()
@@ -140,10 +144,24 @@ function saveDrafts() {
   void saveEditDraft()
 }
 
+async function loadLatestDraft(kind: 'creation' | 'edit') {
+  if (action.value) return
+  action.value = 'navigate'
+  actionError.value = ''
+  try {
+    applyWorkspace(await readWorkspace(), kind)
+  } catch {
+    actionError.value = '无法载入最新草稿，请重试。'
+  } finally {
+    action.value = undefined
+    saveDrafts()
+  }
+}
+
 async function generate(input: { kind: 'creation' } | { kind: 'edit'; sourceVersionId: string }) {
   const { kind } = input
   const draft = kind === 'creation' ? newDraft : editDraft
-  if (action.value || isWaiting.value || !draft.value.value.trim()) return
+  if (action.value || isWaiting.value || draft.saveState.value === 'conflict' || !draft.value.value.trim()) return
   const submission = { requestId: crypto.randomUUID(), ...draft.submission() }
   action.value = kind
   actionError.value = ''
@@ -156,11 +174,13 @@ async function generate(input: { kind: 'creation' } | { kind: 'edit'; sourceVers
       })
     if (response.status === 409 || response.status === 404) {
       const { error, workspace: next } = await response.json()
-      applyWorkspace(next)
-      if (!isServerGenerating.value) actionError.value = error
+      if (!draft.keepConflict()) {
+        applyWorkspace(next)
+        if (!isServerGenerating.value) actionError.value = error
+      }
     } else {
       if (!response.ok) throw new Error('Could not start generation')
-      applyWorkspace((await response.json()).workspace)
+      applyWorkspace((await response.json()).workspace, kind)
     }
   } catch {
     unconfirmedRequestId.value = submission.requestId
@@ -177,11 +197,23 @@ async function changeDraftView(open: boolean) {
   action.value = 'navigate'
   actionError.value = ''
   try {
-    const response = await api.workspace.$patch({ json: { newCreationOpen: open } })
-    if (response.status === 409) applyWorkspace((await response.json()).workspace)
-    else {
+    let json: WorkspaceUpdate = { newCreationOpen: true }
+    if (!open) {
+      const draftVersion = await newDraft.versionToDiscard()
+      if (!draftVersion) return
+      json = { newCreationOpen: false, draftVersion }
+    }
+    const response = await api.workspace.$patch({ json })
+    if (response.status === 409) {
+      const { workspace: latest } = await response.json()
+      if (open) applyWorkspace(latest)
+      else if (!newDraft.keepConflict()) {
+        applyWorkspace(latest, 'creation')
+        actionError.value = '草稿已更新，已载入最新状态。'
+      }
+    } else {
       if (!response.ok) throw new Error('Could not change the workspace view')
-      applyWorkspace(await response.json())
+      applyWorkspace(await response.json(), open ? undefined : 'creation')
     }
   } catch {
     actionError.value = '无法切换工作区，请重试。'
@@ -301,6 +333,7 @@ async function decideEdit(decision: EditDecision) {
           v-model="prompt"
           :maxlength="promptLimit"
           :disabled="!!action || isWaiting"
+          :readonly="saveState === 'conflict'"
           rows="6"
           aria-describedby="draft-status"
         ></textarea>
@@ -308,18 +341,19 @@ async function decideEdit(decision: EditDecision) {
         <div class="draft-footer">
           <p id="draft-status" role="status" :data-state="isWaiting ? undefined : saveState">{{ status }}</p>
           <button v-if="saveState === 'error' && !isWaiting" type="button" @click="saveDraft">重试保存</button>
+          <button v-if="saveState === 'conflict'" type="button" :disabled="!!action" @click="loadLatestDraft('creation')">载入最新草稿</button>
         </div>
         <div class="draft-actions">
           <button
             type="button"
             class="primary"
-            :disabled="!!action || isWaiting || !prompt.trim()"
+            :disabled="!!action || isWaiting || saveState === 'conflict' || !prompt.trim()"
             @click="generate({ kind: 'creation' })"
           >{{ draftError ? '重试生成候选' : '生成 2 张候选' }}</button>
           <button
             v-if="creation"
             type="button"
-            :disabled="!!action || isWaiting"
+            :disabled="!!action || isWaiting || saveState === 'conflict'"
             @click="changeDraftView(false)"
           >返回当前创作</button>
         </div>
@@ -356,6 +390,7 @@ async function decideEdit(decision: EditDecision) {
               :save-state="editSaveState"
               @generate="(sourceVersionId) => generate({ kind: 'edit', sourceVersionId })"
               @save="saveEditDraft"
+              @load-latest="loadLatestDraft('edit')"
             />
             <CandidateSelection
               v-else
@@ -509,6 +544,7 @@ button:focus-visible {
 }
 
 .draft-footer p[data-state='error'],
+.draft-footer p[data-state='conflict'],
 .workspace-error,
 .workspace-message [role='alert'] {
   color: #993c35;

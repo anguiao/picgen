@@ -5,9 +5,15 @@ export interface DraftVersion {
   revision: number
 }
 
+export interface DraftWriteVersion extends DraftVersion {
+  baseRevision?: number
+  // A previous save from this page may have reached SQLite before its reply arrived.
+  pendingSave?: { revision: number; prompt: string }
+}
+
 export interface DraftEdit {
   prompt: string
-  draftVersion: DraftVersion
+  draftVersion: DraftWriteVersion
 }
 
 export const candidateChoices = ['A', 'B'] as const
@@ -38,7 +44,7 @@ export interface Creation {
 export interface CandidateSubmission {
   requestId: string
   prompt: string
-  draftVersion?: DraftVersion
+  draftVersion?: DraftWriteVersion
 }
 
 export interface EditSubmission extends CandidateSubmission {
@@ -48,7 +54,7 @@ export interface EditSubmission extends CandidateSubmission {
 export interface CreationViewUpdate {
   instruction?: string
   viewedVersionId?: string | null
-  draftVersion?: DraftVersion
+  draftVersion?: DraftWriteVersion
 }
 
 export interface EditDecision {
@@ -79,15 +85,34 @@ export interface Workspace {
   request: GenerationRequest | null
 }
 
-export type WorkspaceUpdate = (DraftEdit & { newCreationOpen?: true }) | {
-  prompt?: string
-  newCreationOpen?: boolean
-  draftVersion?: never
-}
+export type WorkspaceUpdate =
+  | { newCreationOpen: false; draftVersion: DraftVersion }
+  | (DraftEdit & { newCreationOpen?: true })
+  | { prompt?: string; newCreationOpen?: true; draftVersion?: never }
 
 export function isDraftVersion(value: unknown): value is DraftVersion {
   return typeof value === 'object' && value !== null &&
     'id' in value && typeof value.id === 'string' &&
     'revision' in value && typeof value.revision === 'number' &&
     Number.isSafeInteger(value.revision) && value.revision >= 0
+}
+
+export function isDraftWriteVersion(value: unknown): value is DraftWriteVersion {
+  if (!isDraftVersion(value)) return false
+  if (!('baseRevision' in value)) return !('pendingSave' in value)
+  const base = value.baseRevision
+  if (typeof base !== 'number' || !Number.isSafeInteger(base) || base < 0 || base > value.revision) return false
+  if (!('pendingSave' in value)) return true
+  const pending = value.pendingSave
+  return typeof pending === 'object' && pending !== null &&
+    'revision' in pending && typeof pending.revision === 'number' && Number.isSafeInteger(pending.revision) &&
+    pending.revision > base && pending.revision < value.revision &&
+    'prompt' in pending && typeof pending.prompt === 'string' && pending.prompt.length <= promptLimit
+}
+
+export function canWriteDraft(current: DraftVersion, savedPrompt: string | null, next: DraftWriteVersion, prompt: string) {
+  if (next.id !== current.id || next.revision < current.revision) return false
+  if (next.revision === current.revision) return savedPrompt === null || savedPrompt === prompt
+  return next.baseRevision === undefined || next.baseRevision === current.revision ||
+    (next.pendingSave?.revision === current.revision && next.pendingSave.prompt === savedPrompt)
 }

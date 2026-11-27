@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import {
   candidateChoices,
+  canWriteDraft,
   type CandidateSubmission,
   type CandidateVersion,
   type Creation,
@@ -77,24 +78,12 @@ function createWorkspaceStore(database: DatabaseSync, imageDirectory: string) {
     SELECT new_prompt, draft_id, draft_revision, active_creation_id, generation_request_id
     FROM workspace WHERE id = 1
   `)
-  const update = database.prepare(`
-    UPDATE workspace
-    SET new_prompt = CASE WHEN :nextId IS NOT NULL THEN NULL ELSE COALESCE(:prompt, new_prompt, '') END,
-        draft_id = COALESCE(:nextId, draft_id),
-        draft_revision = CASE
-          WHEN :nextId IS NOT NULL THEN 0
-          WHEN :prompt IS NOT NULL THEN draft_revision + 1
-          ELSE draft_revision
-        END,
-        generation_request_id = CASE WHEN :nextId IS NOT NULL THEN NULL ELSE generation_request_id END
-    WHERE id = 1
+  const discardDraft = database.prepare(`
+    UPDATE workspace SET new_prompt = NULL, draft_id = ?, draft_revision = 0, generation_request_id = NULL
+    WHERE id = 1 AND draft_id = ? AND draft_revision = ?
   `)
   const saveDraft = database.prepare(`
-    UPDATE workspace
-    SET new_prompt = :prompt, draft_revision = :revision
-    WHERE id = 1
-      AND draft_id = :draftId
-      AND (draft_revision < :revision OR (draft_revision = :revision AND new_prompt = :prompt))
+    UPDATE workspace SET new_prompt = ?, draft_revision = ? WHERE id = 1
   `)
   const selectRequest = database.prepare(`
     SELECT id, kind, prompt, status, creation_id AS creationId, error,
@@ -195,6 +184,10 @@ function createWorkspaceStore(database: DatabaseSync, imageDirectory: string) {
     }
   }
 
+  function newDraftVersion(row: Record<string, unknown>) {
+    return { id: row.draft_id as string, revision: row.draft_revision as number }
+  }
+
   function read(): Workspace {
     const row = select.get()!
     const creation = row.active_creation_id === null ? null : getCreation(row.active_creation_id as string)
@@ -203,7 +196,7 @@ function createWorkspaceStore(database: DatabaseSync, imageDirectory: string) {
     return {
       creation,
       newDraft: row.new_prompt === null ? null : { prompt: row.new_prompt as string },
-      draftVersion: { id: row.draft_id as string, revision: row.draft_revision as number },
+      draftVersion: newDraftVersion(row),
       request: requestId === null ? null : getRequest(requestId as string)!,
     }
   }
@@ -235,18 +228,16 @@ function createWorkspaceStore(database: DatabaseSync, imageDirectory: string) {
     update(change: WorkspaceUpdate): Workspace | undefined {
       return transaction(() => {
         if (findRunningRequest.get()) return
-        if (change.draftVersion) {
-          const result = saveDraft.run({
-            prompt: change.prompt,
-            draftId: change.draftVersion.id,
-            revision: change.draftVersion.revision,
-          })
-          if (!result.changes) return
+        if (change.newCreationOpen === false) {
+          const { id, revision } = change.draftVersion
+          if (!discardDraft.run(randomUUID(), id, revision).changes) return
         } else {
-          update.run({
-            nextId: change.newCreationOpen === false ? randomUUID() : null,
-            prompt: change.prompt ?? null,
-          })
+          const row = select.get()!
+          const current = newDraftVersion(row)
+          const savedPrompt = (row.new_prompt as string | null) ?? ''
+          if (change.draftVersion && !canWriteDraft(current, savedPrompt, change.draftVersion, change.prompt)) return
+          const revision = change.prompt === undefined ? current.revision : change.draftVersion?.revision ?? current.revision + 1
+          saveDraft.run(change.prompt ?? savedPrompt, revision)
         }
         return read()
       })
@@ -264,9 +255,7 @@ function createWorkspaceStore(database: DatabaseSync, imageDirectory: string) {
         const draft = submission.draftVersion
         if (draft) {
           const state = select.get()!
-          if (draft.id !== state.draft_id ||
-              draft.revision < (state.draft_revision as number) ||
-              (draft.revision === state.draft_revision && state.new_prompt !== null && submission.prompt !== state.new_prompt)) {
+          if (!canWriteDraft(newDraftVersion(state), state.new_prompt as string | null, draft, submission.prompt)) {
             return { error: '草稿已有更新。' } as const
           }
         }
@@ -296,8 +285,7 @@ function createWorkspaceStore(database: DatabaseSync, imageDirectory: string) {
         if (findRunningRequest.get()) return { error: '工作区正在生成图片。', status: 409 } as const
         if (creation.pendingVersionId) return { error: '请先决定是否采用上一轮修改稿。', status: 409 } as const
         const draft = submission.draftVersion
-        if (draft && (draft.id !== creation.editDraftVersion.id || draft.revision < creation.editDraftVersion.revision ||
-            (draft.revision === creation.editDraftVersion.revision && submission.prompt !== creation.instruction))) {
+        if (draft && !canWriteDraft(creation.editDraftVersion, creation.instruction, draft, submission.prompt)) {
           return { error: '修改意见已有更新。', status: 409 } as const
         }
         insertEditRequest.run(submission.requestId, submission.prompt, creationId, submission.sourceVersionId)
@@ -365,8 +353,7 @@ function createWorkspaceStore(database: DatabaseSync, imageDirectory: string) {
         const draft = creation.editDraftVersion
         if (instruction !== undefined) {
           if (!creation.currentBaseVersionId || creation.pendingVersionId || findRunningRequest.get()?.kind === 'edit' ||
-              (draftVersion && (draftVersion.id !== draft.id || draftVersion.revision < draft.revision ||
-                (draftVersion.revision === draft.revision && instruction !== creation.instruction)))) {
+              (draftVersion && !canWriteDraft(draft, creation.instruction, draftVersion, instruction))) {
             return { error: '修改意见已有更新。', status: 409 } as const
           }
         }
