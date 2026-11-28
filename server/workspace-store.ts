@@ -294,12 +294,12 @@ function createWorkspaceStore(database: DatabaseSync, imageDirectory: string) {
       })
     },
     generationResult(id: string) {
-      const request = getRequest(id)!
-      return {
-        request,
-        creation: request.creationId === null ? null : getCreation(request.creationId),
-        workspace: read(),
-      }
+      const request = getRequest(id)
+      if (!request) return
+      const workspace = read()
+      let creation = workspace.creation
+      if (creation?.id !== request.creationId) creation = request.creationId === null ? null : getCreation(request.creationId)
+      return { request, creation, workspace }
     },
     async completeCandidateGeneration(request: CreationRequest, images: Uint8Array[]) {
       const files = candidateChoices.map((choice, index) => ({

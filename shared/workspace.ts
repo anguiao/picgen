@@ -85,6 +85,12 @@ export interface Workspace {
   request: GenerationRequest | null
 }
 
+export interface GenerationResult {
+  request: GenerationRequest
+  creation: Creation | null
+  workspace: Workspace
+}
+
 export type WorkspaceUpdate =
   | { newCreationOpen: false; draftVersion: DraftVersion }
   | (DraftEdit & { newCreationOpen?: true })

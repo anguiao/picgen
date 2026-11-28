@@ -1,10 +1,14 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import { promptLimit, type EditDecision, type Workspace, type WorkspaceUpdate } from '../shared/workspace.ts'
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef } from 'vue'
+import {
+  canWriteDraft, promptLimit, type DraftEdit, type EditDecision,
+  type GenerationResult, type Workspace, type WorkspaceUpdate,
+} from '../shared/workspace.ts'
 import { api } from './api.ts'
 import CandidateSelection from './CandidateSelection.vue'
 import EditComparison from './EditComparison.vue'
 import ImageRefinement from './ImageRefinement.vue'
+import RecoveredGeneration from './RecoveredGeneration.vue'
 import VersionTree from './VersionTree.vue'
 import { conflictMessage, useDraft } from './use-draft.ts'
 
@@ -12,7 +16,10 @@ const loadState = ref<'loading' | 'ready' | 'error'>('loading')
 const workspace = ref<Workspace>()
 const action = ref<'creation' | 'edit' | 'navigate' | 'select' | 'decide'>()
 const actionError = ref('')
-const unconfirmedRequestId = ref<string>()
+type GenerationTarget = { kind: 'creation' } | { kind: 'edit'; sourceVersionId: string }
+type PendingSubmission = GenerationTarget & { requestId: string; draft: DraftEdit }
+const unconfirmedSubmission = shallowRef<PendingSubmission>()
+const recoveredResult = shallowRef<GenerationResult>()
 const editor = ref<HTMLTextAreaElement>()
 let pollTimer: number | undefined
 let mounted = true
@@ -21,10 +28,10 @@ const creation = computed(() => workspace.value?.creation)
 const activeRequest = computed(() => workspace.value?.request)
 const isDraftOpen = computed(() => !!workspace.value?.newDraft || !creation.value)
 const isServerGenerating = computed(() => activeRequest.value?.status === 'running')
-const isWaiting = computed(() => !!unconfirmedRequestId.value || isServerGenerating.value ||
+const isWaiting = computed(() => !!unconfirmedSubmission.value || isServerGenerating.value ||
   action.value === 'creation' || action.value === 'edit')
 const generationStatus = computed(() => {
-  if (unconfirmedRequestId.value) return '正在重新连接本机服务，确认生成状态…'
+  if (unconfirmedSubmission.value) return '正在重新连接本机服务，确认生成状态…'
   if (!isWaiting.value) return ''
   return isDraftOpen.value ? '正在生成两张候选…' : '正在生成修改稿…'
 })
@@ -47,13 +54,14 @@ const title = computed(() => {
   return creation.value?.selectedCandidateId ? '精修图片' : '选一张开始精修'
 })
 
-const newDraft = useDraft('picgen.pendingDraft', () => !!action.value || isWaiting.value, async (draft) => {
+const draftsBlocked = () => !!action.value || isWaiting.value || !!recoveredResult.value
+const newDraft = useDraft('picgen.pendingDraft', draftsBlocked, async (draft) => {
   const response = await api.workspace.$patch({ json: draft }, { init: { keepalive: true } })
   if (response.status === 409) return false
   if (!response.ok) throw new Error('Could not save the draft')
   return true
 })
-const editDraft = useDraft('picgen.pendingEdit', () => !!action.value || isWaiting.value || !!pendingVersion.value, async (draft) => {
+const editDraft = useDraft('picgen.pendingEdit', () => draftsBlocked() || !!pendingVersion.value, async (draft) => {
   const response = await api.creations[':id'].view.$patch({
     param: { id: creation.value!.id },
     json: { instruction: draft.prompt, draftVersion: draft.draftVersion },
@@ -106,26 +114,73 @@ function applyWorkspace(state: Workspace, replaceDraft?: 'creation' | 'edit') {
     ? savedEdit.instruction : undefined
   const editLocked = !!savedEdit?.pendingVersionId || (isServerGenerating.value && state.request?.kind === 'edit')
   editDraft.restore(savedEdit?.editDraftVersion, savedInstruction, editLocked, replaceDraft === 'edit')
-  if (isServerGenerating.value) pollWorkspace()
+  if (state.request?.status === 'running' && !recoveredResult.value) pollGeneration(state.request.id)
 }
 
-function pollWorkspace(delay = 600) {
+async function readGeneration(id: string) {
+  const response = await api['generation-requests'][':id'].$get({ param: { id } })
+  if (!response.ok && response.status !== 404) throw new Error('Could not look up the generation request')
+  return response.json()
+}
+
+function workspaceShowsGeneration({ request, workspace }: GenerationResult) {
+  if (workspace.request?.id !== request.id) return false
+  const creation = workspace.creation
+  if (request.kind === 'creation') {
+    if (request.status !== 'completed') return workspace.newDraft?.prompt === request.prompt
+    return !workspace.newDraft && creation?.id === request.creationId && !creation.selectedCandidateId
+  }
+  if (workspace.newDraft || creation?.id !== request.creationId) return false
+  if (request.status === 'completed') return creation.pendingVersionId === request.resultVersionId
+  return creation.currentBaseVersionId === request.sourceVersionId && creation.instruction === request.prompt
+}
+
+function recoverGeneration(result: GenerationResult) {
+  const { request, workspace } = result
+  recoveredResult.value = workspaceShowsGeneration(result) ? undefined : result
+  // Restoring the comparison here leaves the other tab's saved view intact.
+  const state = !recoveredResult.value && request.kind === 'edit' && workspace.creation?.viewedVersionId
+    ? { ...workspace, creation: { ...workspace.creation, viewedVersionId: null } }
+    : workspace
+  applyWorkspace(state, request.kind)
+}
+
+function restoreMissingSubmission(submission: PendingSubmission, latest: Workspace) {
+  const { draft } = submission
+  const editing = submission.kind === 'edit'
+  const editor = editing ? editDraft : newDraft
+  const creation = latest.creation
+  const version = editing ? creation?.editDraftVersion : latest.draftVersion
+  const savedPrompt = editing ? creation?.instruction : latest.newDraft?.prompt
+  const sameForm = editing
+    ? !latest.newDraft && !creation?.pendingVersionId && creation?.currentBaseVersionId === submission.sourceVersionId
+    : !!latest.newDraft || !creation
+  const sameDraft = sameForm && latest.request?.status !== 'running' && version?.id === draft.draftVersion.id
+  if (sameDraft && savedPrompt === draft.prompt && version.revision >= draft.draftVersion.revision) {
+    editor.restore(version, savedPrompt, false, true)
+  } else if (!sameDraft || !canWriteDraft(version, savedPrompt ?? '', draft.draftVersion, draft.prompt)) {
+    editor.keepConflict(draft)
+  }
+  actionError.value = editor.saveState.value === 'conflict'
+    ? '未找到本次生成记录，本次提交的原文已保留。' : '未找到本次生成记录，可以重新提交。'
+}
+
+function pollGeneration(id: string, delay = 600) {
   if (!mounted || pollTimer !== undefined) return
   pollTimer = window.setTimeout(async () => {
-    const state = await readWorkspace().catch(() => undefined)
+    const result = await readGeneration(id).catch(() => undefined)
     pollTimer = undefined
     if (!mounted) return
-    if (!state) {
-      pollWorkspace(1500)
+    if (!result) {
+      pollGeneration(id, 1500)
       return
     }
-    const recovered = state.request?.id === unconfirmedRequestId.value ? state.request?.kind : undefined
-    if (unconfirmedRequestId.value) {
-      if (state.request?.id !== unconfirmedRequestId.value) actionError.value = '未找到本次生成记录，可以重新提交。'
-      unconfirmedRequestId.value = undefined
-    }
-    applyWorkspace(state, recovered)
-    if (!isServerGenerating.value) {
+    const submission = unconfirmedSubmission.value
+    unconfirmedSubmission.value = undefined
+    if (result.request) recoverGeneration(result)
+    else if (submission) restoreMissingSubmission(submission, result.workspace)
+    else applyWorkspace(result.workspace)
+    if (!isServerGenerating.value && !recoveredResult.value) {
       saveDrafts()
       await focusDraft()
     }
@@ -144,25 +199,28 @@ function saveDrafts() {
   void saveEditDraft()
 }
 
-async function loadLatestDraft(kind: 'creation' | 'edit') {
+async function loadCurrentWorkspace(kind?: 'creation' | 'edit') {
   if (action.value) return
   action.value = 'navigate'
   actionError.value = ''
   try {
-    applyWorkspace(await readWorkspace(), kind)
+    const state = await readWorkspace()
+    recoveredResult.value = undefined
+    applyWorkspace(state, kind)
   } catch {
-    actionError.value = '无法载入最新草稿，请重试。'
+    actionError.value = kind ? '无法载入最新草稿，请重试。' : '无法打开当前工作区，请重试。'
   } finally {
     action.value = undefined
     saveDrafts()
   }
 }
 
-async function generate(input: { kind: 'creation' } | { kind: 'edit'; sourceVersionId: string }) {
+async function generate(input: GenerationTarget) {
   const { kind } = input
   const draft = kind === 'creation' ? newDraft : editDraft
   if (action.value || isWaiting.value || draft.saveState.value === 'conflict' || !draft.value.value.trim()) return
-  const submission = { requestId: crypto.randomUUID(), ...draft.submission() }
+  const submittedDraft = draft.submission()
+  const submission = { requestId: crypto.randomUUID(), ...submittedDraft }
   action.value = kind
   actionError.value = ''
   try {
@@ -183,8 +241,8 @@ async function generate(input: { kind: 'creation' } | { kind: 'edit'; sourceVers
       applyWorkspace((await response.json()).workspace, kind)
     }
   } catch {
-    unconfirmedRequestId.value = submission.requestId
-    pollWorkspace(0)
+    unconfirmedSubmission.value = { ...input, requestId: submission.requestId, draft: submittedDraft }
+    pollGeneration(unconfirmedSubmission.value.requestId, 0)
   } finally {
     action.value = undefined
     saveDrafts()
@@ -311,7 +369,7 @@ async function decideEdit(decision: EditDecision) {
       <span class="brand">PicGen</span>
       <span class="workspace-label">本地工作区</span>
       <button
-        v-if="loadState === 'ready' && !isDraftOpen"
+        v-if="loadState === 'ready' && !isDraftOpen && !recoveredResult"
         type="button"
         class="header-action"
         :disabled="!!action || isWaiting"
@@ -320,12 +378,13 @@ async function decideEdit(decision: EditDecision) {
     </div>
   </header>
 
-  <main class="workspace" :class="{ 'with-history': !isDraftOpen && currentBase }" aria-labelledby="workspace-title">
-    <h1 v-if="loadState !== 'ready' || isDraftOpen" id="workspace-title">{{ title }}</h1>
+  <main class="workspace" :class="{ 'with-history': !recoveredResult && !isDraftOpen && currentBase }" aria-labelledby="workspace-title">
+    <h1 v-if="loadState !== 'ready' || (isDraftOpen && !recoveredResult)" id="workspace-title">{{ title }}</h1>
 
     <template v-if="loadState === 'ready'">
       <p v-if="actionError" role="alert" class="workspace-error">{{ actionError }}</p>
-      <div v-if="isDraftOpen" class="draft">
+      <RecoveredGeneration v-if="recoveredResult" :result="recoveredResult" :disabled="!!action" @return="loadCurrentWorkspace()" />
+      <div v-else-if="isDraftOpen" class="draft">
         <label for="prompt">想生成什么图？</label>
         <textarea
           id="prompt"
@@ -341,7 +400,7 @@ async function decideEdit(decision: EditDecision) {
         <div class="draft-footer">
           <p id="draft-status" role="status" :data-state="isWaiting ? undefined : saveState">{{ status }}</p>
           <button v-if="saveState === 'error' && !isWaiting" type="button" @click="saveDraft">重试保存</button>
-          <button v-if="saveState === 'conflict'" type="button" :disabled="!!action" @click="loadLatestDraft('creation')">载入最新草稿</button>
+          <button v-if="saveState === 'conflict'" type="button" :disabled="!!action" @click="loadCurrentWorkspace('creation')">载入最新草稿</button>
         </div>
         <div class="draft-actions">
           <button
@@ -390,7 +449,7 @@ async function decideEdit(decision: EditDecision) {
               :save-state="editSaveState"
               @generate="(sourceVersionId) => generate({ kind: 'edit', sourceVersionId })"
               @save="saveEditDraft"
-              @load-latest="loadLatestDraft('edit')"
+              @load-latest="loadCurrentWorkspace('edit')"
             />
             <CandidateSelection
               v-else

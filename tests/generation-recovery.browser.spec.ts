@@ -1,4 +1,5 @@
 import { fork } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { expect, test } from '@playwright/test'
 import { startServer } from '../server/http.ts'
@@ -51,7 +52,7 @@ for (const kind of ['creation', 'edit'] as const) {
         expect(before.request?.id).toBe(submissions[0])
         let offlineReads = 0
         page.on('requestfailed', (req) => {
-          if (req.method() === 'GET' && req.url() === url + '/api/workspace') offlineReads++
+          if (req.method() === 'GET' && req.url() === url + '/api/generation-requests/' + submissions[0]) offlineReads++
         })
         child.kill('SIGKILL')
         await exited
@@ -137,3 +138,102 @@ test('a submission that never reached the service keeps its draft and allows a m
     await server.close()
   }
 })
+
+for (const kind of ['creation', 'edit'] as const) {
+  test(`a disconnected ${kind} shows its own completed images after another tab opens a new draft`, async ({ page, context }, testInfo) => {
+    const calls: string[] = []
+    const server = await startServer({
+      dataDirectory: testInfo.outputPath('data'), port: 0, serveFrontend: true,
+      async generateCandidates() { calls.push('creation'); return candidatePngs },
+      async editImage() { calls.push('edit'); return [portraitPng] },
+    })
+    const recorded = Promise.withResolvers<Workspace>()
+    const disconnect = Promise.withResolvers<void>()
+    try {
+      await page.goto(server.url)
+      if (kind === 'edit') {
+        await page.getByRole('textbox').fill('用作底图的海报')
+        await page.getByRole('button', { name: '生成 2 张候选' }).click()
+        await page.getByRole('button', { name: '用 B 精修' }).click()
+      }
+      const prompt = '  本页提交的原文\n保留换行。  '
+      await page.getByRole('textbox').fill(prompt)
+      await expect(page.getByRole('status')).toContainText('已保存')
+      await page.route(kind === 'edit' ? '**/api/creations/*/edits' : '**/api/creations', async route => {
+        const response = await route.fetch()
+        recorded.resolve((await response.json()).workspace)
+        await disconnect.promise
+        await route.abort('connectionreset')
+      })
+      await page.getByRole('button', { name: kind === 'edit' ? '生成修改稿' : '生成 2 张候选' }).click()
+      const finished = await recorded.promise
+      const other = await context.newPage()
+      await other.goto(server.url)
+      await other.getByRole('button', { name: '新建创作' }).click()
+      await other.getByRole('textbox').fill('另一页保留的新草稿')
+      await expect(other.getByRole('status')).toHaveText('草稿已保存')
+      disconnect.resolve()
+
+      await expect(page.getByRole('heading', { name: kind === 'edit' ? '本次精修已完成' : '本次候选生成已完成' })).toBeVisible()
+      expect(await page.getByText(/本页提交的原文/).textContent()).toBe(prompt)
+      const resultIds = kind === 'edit'
+        ? [finished.creation!.currentBaseVersionId, finished.creation!.pendingVersionId]
+        : finished.creation!.candidates.map(candidate => candidate.id)
+      for (const id of resultIds) await expect(page.locator(`img[src="/api/versions/${id}/image"]`)).toBeVisible()
+      await expect(page.getByRole('alert')).toHaveCount(0)
+      await page.getByRole('button', { name: '打开当前工作区' }).click()
+      await expect(page.getByRole('textbox')).toHaveValue('另一页保留的新草稿')
+      expect(calls).toEqual(kind === 'edit' ? ['creation', 'edit'] : ['creation'])
+    } finally {
+      disconnect.resolve()
+      await server.close()
+    }
+  })
+
+  test(`an unrecorded ${kind} keeps the submitted text when another tab saves a different draft`, async ({ page, context }, testInfo) => {
+    let calls = 0
+    const server = await startServer({
+      dataDirectory: testInfo.outputPath('data'), port: 0, serveFrontend: true,
+      async generateCandidates() { calls++; return candidatePngs },
+      async editImage() { calls++; return [portraitPng] },
+    })
+    const held = Promise.withResolvers<void>()
+    const disconnect = Promise.withResolvers<void>()
+    try {
+      if (kind === 'edit') {
+        const response = await context.request.post(server.url + '/api/creations', { data: { requestId: randomUUID(), prompt: '底图' } })
+        const { creation } = await response.json()
+        await context.request.put(server.url + '/api/creations/' + creation.id + '/selection', { data: { versionId: creation.candidates[0].id } })
+      }
+      await page.goto(server.url)
+      const prompt = '  蓝色海报\n保留原文。  '
+      await page.getByRole('textbox').fill(prompt)
+      await expect(page.getByRole('status')).toContainText('已保存')
+      const other = await context.newPage()
+      await other.goto(server.url)
+      await expect(other.getByRole('textbox')).toHaveValue(prompt)
+      await page.route(kind === 'edit' ? '**/api/creations/*/edits' : '**/api/creations', async route => {
+        held.resolve()
+        await disconnect.promise
+        await route.abort('connectionreset')
+      })
+      const submit = page.getByRole('button', { name: kind === 'edit' ? '生成修改稿' : '生成 2 张候选' })
+      await submit.click()
+      await held.promise
+      await other.getByRole('textbox').fill('红色海报')
+      await expect(other.getByRole('status')).toContainText('已保存')
+      disconnect.resolve()
+
+      await expect(page.getByRole('alert')).toContainText('未找到本次生成记录')
+      await expect(page.getByRole('textbox')).toHaveValue(prompt)
+      await expect(submit).toBeDisabled()
+      await page.getByRole('button', { name: '载入最新草稿' }).click()
+      await expect(page.getByRole('textbox')).toHaveValue('红色海报')
+      await expect(submit).toBeEnabled()
+      expect(calls).toBe(kind === 'edit' ? 1 : 0)
+    } finally {
+      disconnect.resolve()
+      await server.close()
+    }
+  })
+}

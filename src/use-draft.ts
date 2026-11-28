@@ -30,11 +30,13 @@ export function useDraft(key: string, blocked: () => boolean, persist: (draft: D
     },
   })
 
-  function keepConflict() {
-    if (!queued) return false
+  function keepConflict(edit = queued) {
+    if (!edit) return false
     lastAttempt = undefined
-    conflictCopy.write(queued)
-    buffer.clear(queued)
+    conflictCopy.write(edit)
+    if (queued) buffer.clear(queued)
+    queued = edit
+    text.value = edit.prompt
     saveState.value = 'conflict'
     return true
   }

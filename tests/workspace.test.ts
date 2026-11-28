@@ -225,6 +225,9 @@ test('candidate generation is recorded before calling the provider, deduplicated
   assert.equal(during.request.id, submission.requestId)
   assert.equal(during.request.prompt, prompt)
   assert.equal(during.request.status, 'running')
+  const lookup = await app.request(`/api/generation-requests/${submission.requestId}`)
+  assert.equal(lookup.headers.get('cache-control'), 'no-store')
+  assert.deepEqual((await lookup.json()).request, during.request)
   const replay = await app.request('/api/creations', json('POST', submission))
   assert.equal(replay.status, 202)
   assert.deepEqual((await replay.json()).request, during.request)
@@ -279,6 +282,31 @@ test('candidate generation is recorded before calling the provider, deduplicated
   assert.equal(completedReplay.status, 200)
   assert.equal((await completedReplay.json()).creation.id, creation.id)
   assert.equal(calls, 1)
+})
+
+test('a generation lookup returns the original creation after the workspace moves on', async (t) => {
+  const dataDirectory = mkdtempSync(join(tmpdir(), 'picgen-test-'))
+  t.after(() => rmSync(dataDirectory, { recursive: true, force: true }))
+  using store = openWorkspaceStore(dataDirectory)
+  const calls: string[] = []
+  const app = createApp(store, async prompt => {
+    calls.push(prompt)
+    return candidatePngs
+  })
+  const first = { requestId: randomUUID(), prompt: '第一张海报' }
+  const original = await (await app.request('/api/creations', json('POST', first))).json()
+  await app.request('/api/creations', json('POST', { requestId: randomUUID(), prompt: '第二张海报' }))
+  const latest = store.read()
+  assert.notEqual(latest.creation?.id, original.creation.id)
+
+  const found = await app.request(`/api/generation-requests/${first.requestId}`)
+  assert.equal(found.status, 200)
+  assert.deepEqual(await found.json(), { request: original.request, creation: original.creation, workspace: latest })
+  const absent = await app.request(`/api/generation-requests/${randomUUID()}`)
+  assert.equal(absent.status, 404)
+  assert.deepEqual(await absent.json(), { request: null, workspace: latest })
+  assert.deepEqual(store.read(), latest)
+  assert.deepEqual(calls, ['第一张海报', '第二张海报'])
 })
 
 test('a failed candidate batch keeps the original creation and cleans up its unpublished files', async (t) => {

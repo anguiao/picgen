@@ -71,7 +71,7 @@ export function createApp(
       }
     }
 
-    const result = store.generationResult(request.id)
+    const result = store.generationResult(request.id)!
     const status = result.request.status === 'running' ? 202 : started && result.request.status === 'completed' ? 201 : 200
     return { result, status } as const
   }
@@ -80,6 +80,12 @@ export function createApp(
     .get('/api/workspace', (c) => {
       c.header('Cache-Control', 'no-store')
       return c.json(store.read())
+    })
+    .get('/api/generation-requests/:id', (c) => {
+      c.header('Cache-Control', 'no-store')
+      const result = store.generationResult(c.req.param('id'))
+      if (!result) return c.json({ request: null, workspace: store.read() }, 404)
+      return c.json(result, 200)
     })
     .patch('/api/workspace', workspaceUpdate, (c) => {
       const state = store.update(c.req.valid('json'))
