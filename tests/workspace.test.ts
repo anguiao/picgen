@@ -114,6 +114,9 @@ test('late saves cannot replace a newer revision or restore a discarded draft', 
   const stale = await app.request('/api/workspace', request(old))
   assert.equal(stale.status, 409)
   assert.deepEqual((await stale.json()).workspace.newDraft, { prompt: latest.prompt })
+  const legacy = await app.request('/api/workspace', request({ ...old, draftVersion: { ...draftVersion, revision: 3 } }))
+  assert.equal(legacy.status, 409)
+  assert.deepEqual((await legacy.json()).workspace, await saved.json())
 
   assert.equal((await app.request('/api/workspace', request({ newCreationOpen: false }))).status, 400)
   const oldDiscard = await app.request('/api/workspace', request({ newCreationOpen: false, draftVersion }))
@@ -129,7 +132,7 @@ test('late saves cannot replace a newer revision or restore a discarded draft', 
   assert.equal((await late.json()).workspace.newDraft, null)
 })
 
-test('an existing SQLite draft is preserved when draft revisions are introduced', (t) => {
+test('a migrated SQLite draft is preserved against conflicting legacy writes, including after it is cleared', (t) => {
   const dataDirectory = mkdtempSync(join(tmpdir(), 'picgen-test-'))
   t.after(() => rmSync(dataDirectory, { recursive: true, force: true }))
 
@@ -146,6 +149,16 @@ test('an existing SQLite draft is preserved when draft revisions are introduced'
   assert.deepEqual(restored.newDraft, { prompt: '已保存的草稿' })
   assert.match(restored.draftVersion.id, /^[0-9a-f-]{36}$/)
   assert.equal(restored.draftVersion.revision, 0)
+  const { id } = restored.draftVersion
+  const version = { id, revision: 2 }
+  assert.equal(store.update({ prompt: '旧缓存中的另一段文字', draftVersion: version }), undefined)
+  assert.deepEqual(store.read(), restored)
+  assert.deepEqual(store.update({ prompt: '已保存的草稿', draftVersion: version })?.draftVersion, version)
+
+  const cleared = store.update({ prompt: '', draftVersion: { id, revision: 3, baseRevision: 2 } })
+  assert.deepEqual(cleared?.newDraft, { prompt: '' })
+  assert.equal(store.update({ prompt: '清空前的文字', draftVersion: { id, revision: 4 } }), undefined)
+  assert.deepEqual(store.read(), cleared)
 })
 
 test('the OpenAI provider sends the Flare Images API request and returns the original decoded PNG bytes', async () => {
@@ -661,7 +674,11 @@ test('edits are bound to the current base, deduplicated, and branch when a resul
   const clearedView = await app.request(`${path}/view`, request({ viewedVersionId: null }))
   assert.equal((await clearedView.json()).creation.instruction, '更新草稿')
 
-  const draftVersion = { ...drafted.editDraftVersion, revision: drafted.editDraftVersion.revision + 1 }
+  const legacyVersion = { ...drafted.editDraftVersion, revision: drafted.editDraftVersion.revision + 1 }
+  const conflicting = await app.request(`${path}/view`, request({ instruction: prompt, draftVersion: legacyVersion }))
+  assert.equal(conflicting.status, 409)
+  assert.equal(store.read().creation?.instruction, '更新草稿')
+  const draftVersion = { ...legacyVersion, baseRevision: drafted.editDraftVersion.revision }
   const pending = app.request(`${path}/edits`, json('POST', { ...submission, draftVersion }))
   try {
     assert.equal(await Promise.race([started.promise, Promise.resolve(pending).then((response) => response.status)]), undefined)

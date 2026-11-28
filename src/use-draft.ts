@@ -3,7 +3,7 @@ import { canWriteDraft, type DraftEdit, type DraftVersion } from '../shared/work
 import { pendingDraft } from './pending-draft.ts'
 
 export type SaveState = 'idle' | 'saving' | 'saved' | 'error' | 'conflict'
-export const conflictMessage = '草稿已在另一页更新，你的文字尚未保存。可先复制，再载入最新草稿。'
+export const conflictMessage = '草稿版本有冲突，你的文字尚未保存。可先复制，再载入最新草稿。'
 
 export function useDraft(key: string, blocked: () => boolean, persist: (draft: DraftEdit) => Promise<boolean>) {
   const buffer = pendingDraft(key)

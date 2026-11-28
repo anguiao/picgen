@@ -1,7 +1,18 @@
 import { randomUUID } from 'node:crypto'
-import { expect, test } from '@playwright/test'
+import { expect, test, type APIRequestContext } from '@playwright/test'
 import { startServer } from '../server/http.ts'
 import { candidatePngs } from './candidate-pngs.ts'
+
+async function selectFirstCandidate(request: APIRequestContext, url: string) {
+  const response = await request.post(`${url}/api/creations`, {
+    data: { requestId: randomUUID(), prompt: '作为底图的海报' },
+  })
+  const { creation } = await response.json()
+  const selected = await request.put(`${url}/api/creations/${creation.id}/selection`, {
+    data: { versionId: creation.candidates[0].id },
+  })
+  expect(selected.status()).toBe(200)
+}
 
 for (const field of ['想生成什么图？', '修改意见'] as const) {
   test(`conflicting input in ${field} stays in its tab until the latest draft is loaded`, async ({ context, page }, testInfo) => {
@@ -12,15 +23,7 @@ for (const field of ['想生成什么图？', '修改意见'] as const) {
       async editImage() { calls++; return [candidatePngs[0]] },
     })
     try {
-      if (field === '修改意见') {
-        const response = await context.request.post(`${server.url}/api/creations`, {
-          data: { requestId: randomUUID(), prompt: '作为底图的海报' },
-        })
-        const { creation } = await response.json()
-        await context.request.put(`${server.url}/api/creations/${creation.id}/selection`, {
-          data: { versionId: creation.candidates[0].id },
-        })
-      }
+      if (field === '修改意见') await selectFirstCandidate(context.request, server.url)
       const other = await context.newPage()
       const ours = page.getByRole('textbox', { name: field })
       const theirs = other.getByRole('textbox', { name: field })
@@ -50,6 +53,40 @@ for (const field of ['想生成什么图？', '修改意见'] as const) {
       await other.reload()
       await expect(theirs).toHaveValue('载入后继续编辑')
       expect(calls).toBe(field === '修改意见' ? 1 : 0)
+    } finally {
+      await server.close()
+    }
+  })
+
+  test(`loading a legacy cache for ${field} preserves both the local text and the saved draft`, async ({ page, request }, testInfo) => {
+    const server = await startServer({
+      dataDirectory: testInfo.outputPath('data'), port: 0, serveFrontend: true,
+      async generateCandidates() { return candidatePngs },
+    })
+    try {
+      if (field === '修改意见') await selectFirstCandidate(request, server.url)
+      await page.goto(server.url)
+      const input = page.getByRole('textbox', { name: field })
+      const saved = '另一页已保存的文字'
+      await input.fill(saved)
+      await expect(page.getByRole('status')).toContainText('已保存')
+      const read = async () => (await request.get(`${server.url}/api/workspace`)).json()
+      const before = await read()
+      const version = field === '修改意见' ? before.creation.editDraftVersion : before.draftVersion
+      const legacy = { prompt: '  升级前的原文\n保留空格。  ', draftVersion: { id: version.id, revision: version.revision + 2 } }
+      const key = field === '修改意见' ? 'picgen.pendingEdit' : 'picgen.pendingDraft'
+      await page.evaluate(({ key, legacy }) => localStorage.setItem(key, JSON.stringify(legacy)), { key, legacy })
+
+      await page.reload()
+      await expect(page.getByRole('status')).toContainText('尚未保存')
+      await expect(input).toHaveValue(legacy.prompt)
+      expect(await read()).toEqual(before)
+      await page.reload()
+      await expect(input).toHaveValue(legacy.prompt)
+      await page.getByRole('button', { name: '载入最新草稿' }).click()
+      await expect(input).toHaveValue(saved)
+      await expect(input).toBeEditable()
+      expect(await read()).toEqual(before)
     } finally {
       await server.close()
     }

@@ -119,6 +119,10 @@ export function isDraftWriteVersion(value: unknown): value is DraftWriteVersion 
 export function canWriteDraft(current: DraftVersion, savedPrompt: string | null, next: DraftWriteVersion, prompt: string) {
   if (next.id !== current.id || next.revision < current.revision) return false
   if (next.revision === current.revision) return savedPrompt === null || savedPrompt === prompt
-  return next.baseRevision === undefined || next.baseRevision === current.revision ||
+  if (next.baseRevision === undefined) {
+    // Legacy caches record the intended revision but not the revision they were edited from.
+    return savedPrompt === prompt || (current.revision === 0 && !savedPrompt)
+  }
+  return next.baseRevision === current.revision ||
     (next.pendingSave?.revision === current.revision && next.pendingSave.prompt === savedPrompt)
 }
