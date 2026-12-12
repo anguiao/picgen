@@ -3,6 +3,14 @@
   <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="icon" type="image/svg+xml" href="/src/mark.svg">
+    <script>
+      try {
+        if (localStorage.getItem('picgen.theme') === 'dark') document.documentElement.dataset.theme = 'dark'
+      } catch {
+        // Keep the light theme when browser storage is blocked.
+      }
+    </script>
     <title>PicGen 本地工作区</title>
   </head>
   <body>

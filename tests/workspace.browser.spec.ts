@@ -145,7 +145,7 @@ test('closing and reopening during generation restores the pair and only an expl
     await tree.getByRole('button', { name: /^回看候选 A/ }).click({ timeout: 3000 })
     await expect(reopened.getByRole('heading', { name: '回看候选 A' })).toBeVisible()
     await expect(reopened.getByRole('img', { name: '最初生成的候选 · 候选 A' })).toBeVisible()
-    await expect(reopened.getByText(prompt.trim())).toBeVisible()
+    await expect(reopened.getByRole('region', { name: '回看候选 A' }).getByText(prompt.trim())).toBeVisible()
     await expect(reopened.getByRole('button', { name: '用 A 精修' })).toHaveCount(0)
     await expect(tree.getByRole('button', { name: /候选 B.*当前底图/ })).toBeVisible()
     await reopened.getByRole('button', { name: '返回当前精修' }).click()
@@ -155,6 +155,11 @@ test('closing and reopening during generation restores the pair and only an expl
     await reopened.getByRole('button', { name: '新建创作' }).click()
     await reopened.getByRole('textbox', { name: '想生成什么图？' }).fill('下一次创作')
     await reopened.getByRole('button', { name: '返回当前创作' }).click()
+    const confirmation = reopened.getByRole('dialog', { name: '放弃新建草稿？' })
+    await confirmation.getByRole('button', { name: '继续编辑' }).click()
+    await expect(reopened.getByRole('textbox')).toHaveValue('下一次创作')
+    await reopened.getByRole('button', { name: '返回当前创作' }).click()
+    await confirmation.getByRole('button', { name: '放弃草稿' }).click()
     await expect(reopened.getByText('当前底图 · 候选 B')).toBeVisible()
     expect(calls).toBe(1)
   } finally {
@@ -293,6 +298,7 @@ test('cross-size refinement survives closing, keeps the pending comparison throu
     await reopened.getByRole('button', { name: '生成 2 张候选' }).click()
     await expect(reopened.getByRole('alert')).toHaveText('图像服务未返回两张候选。')
     await reopened.getByRole('button', { name: '返回当前创作' }).click()
+    await reopened.getByRole('button', { name: '放弃草稿' }).click()
     await expect(reopened.getByRole('heading', { name: '对照修改稿 1' })).toBeVisible()
     await expect(reopened.getByRole('alert')).toHaveCount(0)
 

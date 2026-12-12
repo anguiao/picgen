@@ -2,6 +2,7 @@
 import { computed } from 'vue'
 import type { GenerationResult } from '../shared/workspace.ts'
 import VersionImage from './VersionImage.vue'
+import { versionLabel } from './version-label.ts'
 
 const props = defineProps<{ result: GenerationResult; disabled: boolean }>()
 const emit = defineEmits<{ return: [] }>()
@@ -22,27 +23,25 @@ const images = computed(() => {
 </script>
 
 <template>
-  <section aria-labelledby="workspace-title">
+  <section class="recovered" aria-labelledby="workspace-title">
     <h1 id="workspace-title">{{ title }}</h1>
-    <p class="submitted-prompt">{{ result.request.prompt }}</p>
+    <p class="long-text">{{ result.request.prompt }}</p>
     <p v-if="result.request.error" role="alert" class="workspace-error">{{ result.request.error }}</p>
-    <div v-if="images.length" class="result-images">
-      <VersionImage v-for="image in images" :key="image.version.id" :version="image.version" :context="image.context" />
+    <div v-if="images.length" class="image-pair" :class="{ single: images.length === 1 }">
+      <VersionImage v-for="{ version, context } in images" :id="version.id" :key="version.id" :label="`${context} · ${versionLabel(version)}`" />
     </div>
-    <button type="button" :disabled="disabled" @click="emit('return')">打开当前工作区</button>
+    <button type="button" class="solid" :disabled="disabled" @click="emit('return')">打开当前工作区</button>
   </section>
 </template>
 
 <style scoped>
-.submitted-prompt {
-  overflow-wrap: anywhere;
-  white-space: pre-wrap;
-}
-
-.result-images {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
-  gap: 12px;
-  margin-bottom: 16px;
+.recovered {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--gap);
 }
 </style>

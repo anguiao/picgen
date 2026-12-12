@@ -68,7 +68,8 @@ test('branches remain readable and the pending version restores the live compari
     await expect(history(page, 2).getByText(second)).toBeVisible()
     await expect(history(page, 2).getByRole('img', { name: '当时使用的底图 · 修改稿 1' })).toBeVisible()
     await expect(history(page, 2).getByRole('img', { name: '当时生成的结果 · 修改稿 2' })).toBeVisible()
-    await expect(history(page, 2).getByRole('button')).toHaveCount(1)
+    await expect(history(page, 2).getByRole('button', { name: /采用这张|保留底图/ })).toHaveCount(0)
+    await expect(history(page, 2).getByRole('button', { name: /放大/ })).toHaveCount(2)
     await page.getByRole('button', { name: '返回当前精修' }).click()
     await expect(textbox(page)).toHaveValue(second)
     await generate(page, third, 3)
@@ -105,6 +106,8 @@ test('branches remain readable and the pending version restores the live compari
     await expect(page.getByRole('button', { name: '返回当前对照' })).toBeVisible()
 
     await page.setViewportSize({ width: 360, height: 740 })
+    await expect(tree(page)).toBeHidden()
+    await page.getByRole('button', { name: '打开版本历史' }).click()
     await expect(edge(page, v1.id, v2.id)).toHaveAttribute('d', /^M[\d.]+,[\d.]+ V/)
     const outlineParent = (await node(page, '修改稿 1').boundingBox())!
     const outlineChild = (await node(page, '修改稿 2').boundingBox())!
@@ -115,6 +118,7 @@ test('branches remain readable and the pending version restores the live compari
     await expect(edge(page, v1.id, v3.id)).toHaveAttribute('d', /V/)
 
     await node(page, '修改稿 4').click()
+    await expect(tree(page)).toBeHidden()
     await expect(page.getByRole('heading', { name: '对照修改稿 4' })).toBeVisible()
     await expect(page.getByRole('button', { name: '采用这张' })).toBeEnabled()
     await expect(page.getByRole('button', { name: '返回当前对照' })).toHaveCount(0)

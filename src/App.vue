@@ -1,16 +1,20 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef } from 'vue'
+import { ArrowLeft, Download, Moon, PanelLeft, Plus, Sun } from '@lucide/vue'
 import {
-  canWriteDraft, promptLimit, type DraftEdit, type EditDecision,
+  canWriteDraft, type DraftEdit, type EditDecision,
   type GenerationResult, type Workspace, type WorkspaceUpdate,
 } from '../shared/workspace.ts'
-import { api } from './api.ts'
+import { api, imageUrl } from './api.ts'
 import CandidateSelection from './CandidateSelection.vue'
 import EditComparison from './EditComparison.vue'
-import ImageRefinement from './ImageRefinement.vue'
+import PromptComposer from './PromptComposer.vue'
+import VersionImage from './VersionImage.vue'
+import { versionLabel } from './version-label.ts'
+import logo from './mark.svg'
 import RecoveredGeneration from './RecoveredGeneration.vue'
 import VersionTree from './VersionTree.vue'
-import { conflictMessage, useDraft } from './use-draft.ts'
+import { useDraft } from './use-draft.ts'
 
 const loadState = ref<'loading' | 'ready' | 'error'>('loading')
 const workspace = ref<Workspace>()
@@ -20,7 +24,13 @@ type GenerationTarget = { kind: 'creation' } | { kind: 'edit'; sourceVersionId: 
 type PendingSubmission = GenerationTarget & { requestId: string; draft: DraftEdit }
 const unconfirmedSubmission = shallowRef<PendingSubmission>()
 const recoveredResult = shallowRef<GenerationResult>()
-const editor = ref<HTMLTextAreaElement>()
+const editor = ref<InstanceType<typeof PromptComposer>>()
+const discardDialog = ref<HTMLDialogElement>()
+const historyPanel = ref<HTMLDialogElement>()
+const narrow = window.matchMedia('(max-width: 900px)')
+const compact = ref(narrow.matches)
+const historyOpen = ref(!narrow.matches)
+const dark = ref(document.documentElement.dataset.theme === 'dark')
 let pollTimer: number | undefined
 let mounted = true
 
@@ -49,10 +59,8 @@ const historyVersion = computed(() => {
 })
 const comparedVersion = computed(() => historyVersion.value ?? pendingVersion.value)
 const comparisonSource = computed(() => creation.value?.versions.find(({ id }) => id === comparedVersion.value?.parentVersionId))
-const title = computed(() => {
-  if (isDraftOpen.value) return '新建创作'
-  return creation.value?.selectedCandidateId ? '精修图片' : '选一张开始精修'
-})
+const hasHistory = computed(() => !!currentBase.value && !isDraftOpen.value && !recoveredResult.value)
+const exportVersion = computed(() => hasHistory.value && !historyVersion.value ? currentBase.value : undefined)
 
 const draftsBlocked = () => !!action.value || isWaiting.value || !!recoveredResult.value
 const newDraft = useDraft('picgen.pendingDraft', draftsBlocked, async (draft) => {
@@ -73,16 +81,44 @@ const editDraft = useDraft('picgen.pendingEdit', () => draftsBlocked() || !!pend
 const { value: prompt, saveState, save: saveDraft } = newDraft
 const { value: instruction, saveState: editSaveState, save: saveEditDraft } = editDraft
 
-const status = computed(() => generationStatus.value || ({
-  idle: '草稿会自动保存到本机',
-  saving: '正在保存…',
-  saved: '草稿已保存',
-  error: '保存失败',
-  conflict: conflictMessage,
-})[saveState.value])
+function switchTheme() {
+  dark.value = !dark.value
+  const theme = dark.value ? 'dark' : 'light'
+  document.documentElement.dataset.theme = theme
+  try {
+    localStorage.setItem('picgen.theme', theme)
+  } catch {
+    // The current tab can still switch themes when storage is unavailable.
+  }
+}
 
-onMounted(loadWorkspace)
+function resizeHistory() {
+  if (compact.value) historyPanel.value?.close()
+  compact.value = narrow.matches
+  historyOpen.value = !compact.value
+}
+
+function toggleHistory() {
+  historyOpen.value = !historyOpen.value
+  if (compact.value && historyOpen.value) historyPanel.value!.showModal()
+}
+
+function viewVersion(id: string) {
+  if (compact.value) historyPanel.value!.close()
+  return changeVersionView(id)
+}
+
+function returnToCreation() {
+  if (prompt.value) discardDialog.value!.showModal()
+  else void changeDraftView(false)
+}
+
+onMounted(() => {
+  narrow.addEventListener('change', resizeHistory)
+  void loadWorkspace()
+})
 onUnmounted(() => {
+  narrow.removeEventListener('change', resizeHistory)
   mounted = false
   window.clearTimeout(pollTimer)
 })
@@ -365,286 +401,113 @@ async function decideEdit(decision: EditDecision) {
 
 <template>
   <header class="app-header">
-    <div class="header-content">
-      <span class="brand">PicGen</span>
-      <span class="workspace-label">本地工作区</span>
+    <div class="brand"><img :src="logo" alt="">PicGen</div>
+    <template v-if="loadState === 'ready' && !recoveredResult">
+      <span class="separator"></span>
       <button
-        v-if="loadState === 'ready' && !isDraftOpen && !recoveredResult"
-        type="button"
-        class="header-action"
-        :disabled="!!action || isWaiting"
-        @click="changeDraftView(true)"
-      >新建创作</button>
+        v-if="hasHistory" class="icon-button panel-toggle" type="button"
+        :aria-label="historyOpen ? '收起版本历史' : '打开版本历史'"
+        :title="historyOpen ? '收起版本历史' : '打开版本历史'"
+        :aria-expanded="historyOpen" aria-controls="history-panel" @click="toggleHistory"
+      ><PanelLeft /></button>
+      <span class="project-title" :title="isDraftOpen ? undefined : creation?.prompt">
+        {{ isDraftOpen ? '新建创作' : creation?.prompt }}
+      </span>
+    </template>
+    <div class="header-actions">
+      <button
+        class="icon-button" type="button" :aria-label="dark ? '切换到浅色模式' : '切换到深色模式'"
+        :title="dark ? '切换到浅色模式' : '切换到深色模式'" @click="switchTheme"
+      >
+        <Sun v-if="dark" /><Moon v-else />
+      </button>
+      <template v-if="loadState === 'ready' && !recoveredResult">
+        <button
+          v-if="!isDraftOpen" type="button" class="new-action outline" aria-label="新建创作" title="新建创作"
+          :disabled="!!action || isWaiting" @click="changeDraftView(true)"
+        ><Plus /><span>新建创作</span></button>
+        <button
+          v-else-if="creation" type="button" class="outline"
+          :disabled="!!action || isWaiting || saveState === 'conflict'" @click="returnToCreation"
+        ><ArrowLeft /> 返回当前创作</button>
+        <a
+          v-if="exportVersion" class="solid export" :href="imageUrl(exportVersion.id)"
+          :download="`PicGen-${exportVersion.choice ?? 'v' + exportVersion.number}.png`"
+          aria-label="导出 PNG" :title="`导出当前底图 · ${versionLabel(exportVersion)}`"
+        ><Download /><span>导出 PNG</span></a>
+      </template>
     </div>
   </header>
 
-  <main class="workspace" :class="{ 'with-history': !recoveredResult && !isDraftOpen && currentBase }" aria-labelledby="workspace-title">
-    <h1 v-if="loadState !== 'ready' || (isDraftOpen && !recoveredResult)" id="workspace-title">{{ title }}</h1>
+  <div class="workspace">
+    <dialog
+      v-if="hasHistory && creation && currentBase" id="history-panel" ref="historyPanel"
+      :open="historyOpen && !compact" :class="{ drawer: compact }" aria-label="版本历史"
+      @click.self="compact && historyPanel!.close()" @close="historyOpen = !compact"
+    >
+      <VersionTree
+        v-if="historyOpen" :key="creation.id" :creation="creation"
+        :active-version-id="comparedVersion?.id ?? currentBase.id" :disabled="!!action || isWaiting"
+        @view="viewVersion" @close="historyPanel!.close()"
+      />
+    </dialog>
 
-    <template v-if="loadState === 'ready'">
-      <p v-if="actionError" role="alert" class="workspace-error">{{ actionError }}</p>
-      <RecoveredGeneration v-if="recoveredResult" :result="recoveredResult" :disabled="!!action" @return="loadCurrentWorkspace()" />
-      <div v-else-if="isDraftOpen" class="draft">
-        <label for="prompt">想生成什么图？</label>
-        <textarea
-          id="prompt"
-          ref="editor"
-          v-model="prompt"
-          :maxlength="promptLimit"
-          :disabled="!!action || isWaiting"
-          :readonly="saveState === 'conflict'"
-          rows="6"
-          aria-describedby="draft-status"
-        ></textarea>
-        <p v-if="draftError && !isWaiting" role="alert" class="workspace-error">{{ draftError }}</p>
-        <div class="draft-footer">
-          <p id="draft-status" role="status" :data-state="isWaiting ? undefined : saveState">{{ status }}</p>
-          <button v-if="saveState === 'error' && !isWaiting" type="button" @click="saveDraft">重试保存</button>
-          <button v-if="saveState === 'conflict'" type="button" :disabled="!!action" @click="loadCurrentWorkspace('creation')">载入最新草稿</button>
-        </div>
-        <div class="draft-actions">
-          <button
-            type="button"
-            class="primary"
-            :disabled="!!action || isWaiting || saveState === 'conflict' || !prompt.trim()"
-            @click="generate({ kind: 'creation' })"
-          >{{ draftError ? '重试生成候选' : '生成 2 张候选' }}</button>
-          <button
-            v-if="creation"
-            type="button"
-            :disabled="!!action || isWaiting || saveState === 'conflict'"
-            @click="changeDraftView(false)"
-          >返回当前创作</button>
-        </div>
-      </div>
-      <template v-else-if="creation">
-        <VersionTree
-          v-if="currentBase"
-          :key="creation.id"
-          :creation="creation"
-          :active-version-id="comparedVersion?.id ?? currentBase.id"
-          :path-label="historyVersion ? '正在回看' : pendingVersion ? '正在对照' : '当前底图'"
-          :disabled="!!action || isWaiting"
-          @view="changeVersionView"
-        />
-        <div class="creation-stage">
-          <EditComparison
-            v-if="comparedVersion"
-            :base="comparisonSource"
-            :version="comparedVersion"
-            :return-label="historyVersion ? (pendingVersion ? '返回当前对照' : '返回当前精修') : undefined"
-            :disabled="!!action || isWaiting"
-            @decide="decideEdit"
-            @return="changeVersionView(null)"
+    <main aria-labelledby="workspace-title" :class="{ welcome: isDraftOpen && !recoveredResult }">
+      <template v-if="loadState === 'ready'">
+        <p v-if="actionError" role="alert" class="workspace-error">{{ actionError }}</p>
+        <RecoveredGeneration v-if="recoveredResult" :result="recoveredResult" :disabled="!!action" @return="loadCurrentWorkspace()" />
+        <template v-else-if="isDraftOpen">
+          <div class="start-heading">
+            <img :src="logo" alt="">
+            <h1 id="workspace-title" class="sr-only">新建创作</h1>
+            <h2>想生成什么图？</h2>
+          </div>
+          <PromptComposer
+            ref="editor" v-model="prompt" creating :disabled="!!action || isWaiting"
+            :generation-status="generationStatus" :error="draftError" :save-state="saveState"
+            @generate="generate({ kind: 'creation' })" @save="saveDraft" @load-latest="loadCurrentWorkspace('creation')"
           />
-          <template v-else>
-            <h1 id="workspace-title">{{ title }}</h1>
-            <ImageRefinement
-              v-if="currentBase"
-              v-model="instruction"
-              :base="currentBase"
-              :disabled="!!action || isWaiting"
-              :generation-status="generationStatus"
-              :error="editError"
-              :save-state="editSaveState"
-              @generate="(sourceVersionId) => generate({ kind: 'edit', sourceVersionId })"
-              @save="saveEditDraft"
-              @load-latest="loadCurrentWorkspace('edit')"
-            />
-            <CandidateSelection
-              v-else
-              :key="creation.id"
-              :creation="creation"
-              :disabled="!!action"
-              @select="selectCandidate"
+          <p class="caption">{{ isWaiting ? '可以关闭页面，下次打开时会恢复生成结果。' : '先生成两张候选，选一张继续精修。' }}</p>
+          <dialog ref="discardDialog" class="discard" aria-labelledby="discard-title">
+            <h2 id="discard-title">放弃新建草稿？</h2>
+            <p>返回当前创作后，这份草稿会从本机删除。</p>
+            <div class="actions">
+              <button type="button" class="outline" autofocus @click="discardDialog!.close()">继续编辑</button>
+              <button type="button" class="primary" @click="discardDialog!.close(); changeDraftView(false)">放弃草稿</button>
+            </div>
+          </dialog>
+        </template>
+        <template v-else-if="creation">
+          <EditComparison
+            v-if="comparedVersion" :key="comparedVersion.id" :base="comparisonSource" :version="comparedVersion"
+            :return-label="historyVersion ? (pendingVersion ? '返回当前对照' : '返回当前精修') : undefined"
+            :disabled="!!action || isWaiting" @decide="decideEdit" @return="changeVersionView(null)"
+          />
+          <template v-else-if="currentBase">
+            <h1 id="workspace-title" class="sr-only">精修图片</h1>
+            <VersionImage :id="currentBase.id" :label="`当前底图 · ${versionLabel(currentBase)}`" interactive />
+            <PromptComposer
+              v-model="instruction" :disabled="!!action || isWaiting" :generation-status="generationStatus"
+              :error="editError" :save-state="editSaveState"
+              @generate="generate({ kind: 'edit', sourceVersionId: currentBase.id })"
+              @save="saveEditDraft" @load-latest="loadCurrentWorkspace('edit')"
             />
           </template>
-        </div>
+          <CandidateSelection
+            v-else :key="creation.id" :creation="creation" :disabled="!!action" @select="selectCandidate"
+          />
+        </template>
       </template>
-    </template>
-
-    <div v-else class="draft workspace-message">
-      <p v-if="loadState === 'loading'" role="status">正在打开工作区…</p>
-      <template v-else>
-        <p role="alert">无法打开工作区。</p>
-        <button type="button" @click="loadWorkspace">重试</button>
-      </template>
-    </div>
-  </main>
+      <div v-else class="workspace-message">
+        <h1 id="workspace-title" class="sr-only">本地工作区</h1>
+        <p v-if="loadState === 'loading'" role="status">正在打开工作区…</p>
+        <template v-else>
+          <p role="alert">无法打开工作区。</p>
+          <button type="button" class="outline" @click="loadWorkspace">重试</button>
+        </template>
+      </div>
+    </main>
+  </div>
 </template>
 
-<style>
-:root {
-  color: #1e2d25;
-  background: #f6f6f0;
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
-  line-height: 1.55;
-  font-synthesis: none;
-}
-
-* {
-  box-sizing: border-box;
-}
-
-body {
-  margin: 0;
-}
-
-.app-header {
-  background: #fff;
-  border-bottom: 1px solid #dce2d9;
-}
-
-.header-content {
-  display: flex;
-  align-items: baseline;
-  gap: 14px;
-  max-width: 1080px;
-  min-height: 68px;
-  margin-inline: auto;
-  padding: 17px clamp(18px, 5vw, 38px);
-}
-
-.header-action {
-  margin-left: auto;
-}
-
-.brand {
-  font-size: 23px;
-  font-weight: 720;
-  letter-spacing: -.045em;
-}
-
-.workspace-label,
-.draft-footer p,
-.workspace-message p {
-  color: #53645a;
-  font-size: 14px;
-}
-
-.workspace {
-  max-width: 800px;
-  margin-inline: auto;
-  padding: clamp(36px, 9vw, 98px) clamp(18px, 5vw, 38px) 48px;
-}
-
-.workspace.with-history {
-  max-width: 1080px;
-  padding-top: clamp(24px, 5vw, 52px);
-}
-
-.creation-stage {
-  max-width: 724px;
-  margin-inline: auto;
-}
-
-h1 {
-  margin: 0 0 20px;
-  font-size: clamp(27px, 5vw, 36px);
-  font-weight: 650;
-  line-height: 1.2;
-  letter-spacing: -.035em;
-}
-
-.draft {
-  display: grid;
-  gap: 12px;
-  padding: clamp(16px, 4vw, 28px);
-  background: #fff;
-  border: 1px solid #dce2d9;
-  border-radius: 14px;
-}
-
-label {
-  font-size: 15px;
-  font-weight: 600;
-}
-
-textarea {
-  display: block;
-  width: 100%;
-  min-height: 150px;
-  resize: vertical;
-  padding: 12px 14px;
-  border: 1px solid #a9b7ad;
-  border-radius: 8px;
-  color: inherit;
-  background: #fbfcf9;
-  font: inherit;
-  line-height: 1.65;
-}
-
-textarea:focus,
-button:focus-visible {
-  outline: 2px solid #3e7558;
-  outline-offset: 2px;
-}
-
-.draft-footer,
-.draft-actions,
-.workspace-message {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 14px;
-}
-
-.draft-footer {
-  min-height: 26px;
-}
-
-.draft-footer p,
-.workspace-message p {
-  margin: 0;
-}
-
-.draft-footer p[data-state='saved'] {
-  color: #326849;
-}
-
-.draft-footer p[data-state='error'],
-.draft-footer p[data-state='conflict'],
-.workspace-error,
-.workspace-message [role='alert'] {
-  color: #993c35;
-}
-
-.workspace-error {
-  margin: 0 0 12px;
-}
-
-.draft .workspace-error {
-  margin: 0;
-}
-
-button {
-  padding: 5px 12px;
-  border: 1px solid #a9b7ad;
-  border-radius: 6px;
-  color: inherit;
-  background: #fff;
-  cursor: pointer;
-  font: inherit;
-  font-size: 14px;
-}
-
-button:hover:not(:disabled) {
-  border-color: #3e7558;
-}
-
-button.primary {
-  border-color: #326849;
-  color: #fff;
-  background: #326849;
-  font-weight: 600;
-}
-
-button.primary:hover:not(:disabled) {
-  background: #255138;
-}
-
-button:disabled {
-  opacity: .6;
-  cursor: default;
-}
-</style>
+<style src="./workspace.css"></style>

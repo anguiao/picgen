@@ -147,12 +147,15 @@ test('returning from a stale tab preserves both a newer revision and a replaceme
     for (const latest of ['第一份草稿的新文字', '重新新建的另一份草稿']) {
       await ours.fill(latest)
       await expect(page.getByRole('status')).toHaveText('草稿已保存')
+      const hadDraft = await theirs.inputValue()
       await back.click()
+      if (hadDraft) await other.getByRole('button', { name: '放弃草稿' }).click()
       await expect(other.getByRole('alert')).toContainText('草稿已更新')
       await expect(theirs).toHaveValue(latest)
       const state = await (await context.request.get(`${server.url}/api/workspace`)).json()
       expect(state.newDraft).toEqual({ prompt: latest })
       await page.getByRole('button', { name: '返回当前创作' }).click()
+      await page.getByRole('button', { name: '放弃草稿' }).click()
       await expect(page.getByRole('heading', { name: '选一张开始精修' })).toBeVisible()
       await open.click()
     }
